@@ -636,3 +636,121 @@ export function ensureSkyboxAssets({
     rgb,
   };
 }
+
+/**
+ * Compute world geometry + entity bounds of a VMF and append a 6-wall sealed
+ * `TOOLS/TOOLSSKYBOX` outer enclosure inside `world {}`.
+ *
+ * Used strictly as an automated leak-recovery primitive when a decompiled BSP
+ * fails `vbsp` with `WORLD_LEAK` (e.g., displacement terrain or stripped exterior
+ * faces leaving a hairline void opening). Never alters existing solids/entities.
+ */
+export function sealLeakingVmfWithSkyboxShell(vmfText, {
+  padding = 128,
+  wallThickness = 32,
+  material = "TOOLS/TOOLSSKYBOX",
+} = {}) {
+  const text = String(vmfText || "");
+  let minX = Infinity, maxX = -Infinity;
+  let minY = Infinity, maxY = -Infinity;
+  let minZ = Infinity, maxZ = -Infinity;
+  for (const m of text.matchAll(/\((-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)/g)) {
+    const x = Number(m[1]), y = Number(m[2]), z = Number(m[3]);
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  for (const m of text.matchAll(/"origin"\s+"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)"/g)) {
+    const x = Number(m[1]), y = Number(m[2]), z = Number(m[3]);
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+  }
+  if (!Number.isFinite(minX)) {
+    throw new Error("SEAL_VMF_NO_BOUNDS: Cannot determine VMF bounds for skybox shell");
+  }
+
+  let maxId = 100000;
+  for (const m of text.matchAll(/"id"\s+"(\d+)"/g)) {
+    const id = Number(m[1]);
+    if (id > maxId) maxId = id;
+  }
+  const nextId = () => String(++maxId);
+
+  const clamp = (v) => Math.max(-16000, Math.min(16000, Math.round(v)));
+  const x0 = clamp(minX - padding), x1 = clamp(maxX + padding);
+  const y0 = clamp(minY - padding), y1 = clamp(maxY + padding);
+  const z0 = clamp(minZ - padding), z1 = clamp(maxZ + padding);
+  const t = Math.max(16, Math.round(wallThickness));
+
+  const boxSolid = (ax, ay, az, bx, by, bz) => {
+    const sid = nextId();
+    const faces = [
+      // top (+Z)
+      [`(${ax} ${by} ${bz}) (${bx} ${by} ${bz}) (${bx} ${ay} ${bz})`, "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"],
+      // bottom (-Z)
+      [`(${ax} ${ay} ${az}) (${bx} ${ay} ${az}) (${bx} ${by} ${az})`, "[1 0 0 0] 0.25", "[0 -1 0 0] 0.25"],
+      // west (-X)
+      [`(${ax} ${by} ${bz}) (${ax} ${ay} ${bz}) (${ax} ${ay} ${az})`, "[0 1 0 0] 0.25", "[0 0 -1 0] 0.25"],
+      // east (+X)
+      [`(${bx} ${by} ${az}) (${bx} ${ay} ${az}) (${bx} ${ay} ${bz})`, "[0 1 0 0] 0.25", "[0 0 -1 0] 0.25"],
+      // north (+Y)
+      [`(${bx} ${by} ${bz}) (${ax} ${by} ${bz}) (${ax} ${by} ${az})`, "[1 0 0 0] 0.25", "[0 0 -1 0] 0.25"],
+      // south (-Y)
+      [`(${bx} ${ay} ${az}) (${ax} ${ay} ${az}) (${ax} ${ay} ${bz})`, "[1 0 0 0] 0.25", "[0 0 -1 0] 0.25"],
+    ];
+    const sideBlocks = faces.map(([plane, u, v]) => [
+      `\t\tside`,
+      `\t\t{`,
+      `\t\t\t"id" "${nextId()}"`,
+      `\t\t\t"plane" "${plane}"`,
+      `\t\t\t"material" "${material}"`,
+      `\t\t\t"uaxis" "${u}"`,
+      `\t\t\t"vaxis" "${v}"`,
+      `\t\t\t"rotation" "0"`,
+      `\t\t\t"lightmapscale" "16"`,
+      `\t\t\t"smoothing_groups" "0"`,
+      `\t\t}`,
+    ].join("\n")).join("\n");
+    return `\tsolid\n\t{\n\t\t"id" "${sid}"\n${sideBlocks}\n\t}`;
+  };
+
+  const walls = [
+    boxSolid(x0 - t, y0 - t, z0 - t, x1 + t, y1 + t, z0), // floor
+    boxSolid(x0 - t, y0 - t, z1, x1 + t, y1 + t, z1 + t), // ceiling
+    boxSolid(x0 - t, y0 - t, z0, x0, y1 + t, z1),         // west
+    boxSolid(x1, y0 - t, z0, x1 + t, y1 + t, z1),         // east
+    boxSolid(x0, y0 - t, z0, x1, y0, z1),                 // south
+    boxSolid(x0, y1, z0, x1, y1 + t, z1),                 // north
+  ].join("\n");
+
+  // Locate closing brace of top-level `world { ... }` block
+  const worldMatch = text.match(/(?:^|\r?\n)world\s*\{/);
+  if (!worldMatch) {
+    throw new Error("SEAL_VMF_NO_WORLD: Cannot locate world block in VMF");
+  }
+  let depth = 0;
+  let worldCloseIdx = -1;
+  for (let i = text.indexOf("{", worldMatch.index); i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) {
+        worldCloseIdx = i;
+        break;
+      }
+    }
+  }
+  if (worldCloseIdx < 0) {
+    throw new Error("SEAL_VMF_UNCLOSED_WORLD: Malformed world block in VMF");
+  }
+
+  const outText = text.slice(0, worldCloseIdx) + "\n" + walls + "\n" + text.slice(worldCloseIdx);
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    addedSolids: 6,
+    bounds: { x0, x1, y0, y1, z0, z1, wallThickness: t },
+    vmfText: outText,
+  };
+}

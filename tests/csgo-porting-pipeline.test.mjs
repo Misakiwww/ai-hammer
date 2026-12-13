@@ -30,6 +30,7 @@ import {
   downgradeAdvancedCsgoVmt,
   discoverLocalSteamVpks,
   ensureSkyboxAssets,
+  sealLeakingVmfWithSkyboxShell,
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
@@ -830,4 +831,16 @@ test("Compat fixes: strip WaterLOD from non-Water VMT, repair sub-4x4 DXT VTF, r
     "plaster/wall01"
   );
   assert.equal(stripBspCubemapPatchMaterial("concrete/wall_01"), "concrete/wall_01");
+
+  // 5. sealLeakingVmfWithSkyboxShell wraps leaking VMF in 6 TOOLS/TOOLSSKYBOX walls
+  const leakVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    'entity { "id" "2" "classname" "info_player_start" "origin" "100 200 64" }',
+  ].join("\n");
+  const sealed = sealLeakingVmfWithSkyboxShell(leakVmf, { padding: 64, wallThickness: 32 });
+  assert.equal(sealed.addedSolids, 6);
+  assert.equal((sealed.vmfText.match(/TOOLS\/TOOLSSKYBOX/g) || []).length, 36);
+  assert.equal(sealed.bounds.x0, 36);
+  assert.equal(sealed.bounds.x1, 164);
 });
