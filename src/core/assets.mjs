@@ -38,6 +38,7 @@ import {
   inspectSourceMdlHeader, locateAssetsInValveVpkR270
 } from "../source-vpk-model.mjs";
 import {inspectModelBuffersForTesting} from "../source-native-real-mesh.mjs";
+import {resolveGameSubpath} from "../steam-paths.mjs";
 
 export const ASSETS_SCHEMA = "ai-hammer-assets-hb043b-v1";
 
@@ -47,23 +48,23 @@ const fail = (code, detail) => {
 
 /* ------------------------------------------------------------------ sources */
 
-/** Installed Source 1 content roots on this workstation, in `_dir.vpk` form. */
+/** Installed Source 1 content roots discovered on this machine, in `_dir.vpk` form. */
 export const DEFAULT_GAME_SOURCES = Object.freeze([
   Object.freeze({
     id: "css", game: "Counter-Strike: Source", kind: "vpk",
-    index: "E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike/cstrike_pak_dir.vpk"
+    index: resolveGameSubpath("Counter-Strike Source", "cstrike", "cstrike_pak_dir.vpk")
   }),
   Object.freeze({
     id: "css-hl2", game: "Half-Life 2 (mounted by CS:S)", kind: "vpk",
-    index: "E:/SteamLibrary/steamapps/common/Counter-Strike Source/hl2/hl2_misc_dir.vpk"
+    index: resolveGameSubpath("Counter-Strike Source", "hl2", "hl2_misc_dir.vpk")
   }),
   Object.freeze({
     id: "css-hl2-textures", game: "Half-Life 2 textures (mounted by CS:S)", kind: "vpk",
-    index: "E:/SteamLibrary/steamapps/common/Counter-Strike Source/hl2/hl2_textures_dir.vpk"
+    index: resolveGameSubpath("Counter-Strike Source", "hl2", "hl2_textures_dir.vpk")
   }),
   Object.freeze({
     id: "gmod", game: "Garry's Mod", kind: "vpk",
-    index: "E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod/garrysmod_dir.vpk"
+    index: resolveGameSubpath("GarrysMod", "garrysmod", "garrysmod_dir.vpk")
   })
 ]);
 

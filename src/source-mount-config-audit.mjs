@@ -1,7 +1,8 @@
 import {readFileSync,lstatSync} from "node:fs";
 import {VmfError,digest} from "./vmf-lossless.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 const configs=Object.freeze({
- client:"E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod/cfg/mount.cfg",
+ client:resolveGameSubpath("GarrysMod","garrysmod","cfg","mount.cfg"),
  isolatedServer:"artifacts/isolated-gmod-ds/server/garrysmod/cfg/mount.cfg",
  isolatedDepots:"artifacts/isolated-gmod-ds/server/garrysmod/cfg/mountdepots.txt"
 });

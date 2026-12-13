@@ -32,7 +32,7 @@ node bin/ai-hammer.mjs exec compile.map --vmf examples/courtyard-pavilion/courty
 | :---: | :---: |
 | ![Top XY](./top-xy.png) | ![Side XZ](./side-xz.png) |
 
-### 3. Hammer / Hammer++ & In-Game Screenshots
-| Hammer / Hammer++ Editor | Garry's Mod / CS:S In-Game |
+### 3. In-Game Screenshots (Garry's Mod)
+| Double-Height Lounge & Stairs | Courtyard & Glass Facade |
 | :---: | :---: |
-| *Open `courtyard-pavilion.vmf` in Hammer++ and save screenshot as `hammer-editor.png`* | *Load the compiled `.bsp` in GMod / CS:S and save screenshot as `in-game.png`* |
+| ![In-Game Interior](./in-game-interior.jpg) | ![In-Game Exterior](./in-game-exterior.jpg) |

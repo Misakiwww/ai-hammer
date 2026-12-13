@@ -2,11 +2,12 @@ import {existsSync,lstatSync,openSync,readSync,closeSync,readFileSync} from "nod
 import {join} from "node:path";
 import {VmfError} from "./vmf-lossless.mjs";
 import {indexValveVpkDirectory} from "./source-vpk-asset-audit.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 
 const sources=Object.freeze({
- gmod:{dir:"E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod",base:"garrysmod",
+ gmod:{dir:resolveGameSubpath("GarrysMod","garrysmod"),base:"garrysmod",
         version:48,mount:"GAME_NATIVE"},
- css:{dir:"E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike",base:"cstrike_pak",
+ css:{dir:resolveGameSubpath("Counter-Strike Source","cstrike"),base:"cstrike_pak",
       version:44,mount:"CSS_EXTERNAL_MOUNT_REQUIRED"}
 });
 const models=Object.freeze({

@@ -28,10 +28,11 @@ import {existsSync,readFileSync,statSync} from "node:fs";
 import {basename,join,resolve} from "node:path";
 import {fileURLToPath} from "node:url";
 import {VmfError} from "./vmf-lossless.mjs";
+import {resolveSteamCommonRoot} from "./steam-paths.mjs";
 
 export const SOURCE1_GAME_TOOLCHAIN_SCHEMA="source1-game-toolchain-v1";
 export const PROJECT_ROOT=resolve(fileURLToPath(new URL("..",import.meta.url)));
-export const STEAM_ROOT=process.env.SOURCE_EDITOR_STEAM_ROOT??"E:/SteamLibrary/steamapps/common";
+export const STEAM_ROOT=resolveSteamCommonRoot("GarrysMod");
 
 /** Stage order is part of the contract: VBSP first, then VIS, then RAD. */
 export const SOURCE_STAGE_NAMES=Object.freeze(["vbsp","vvis","vrad"]);

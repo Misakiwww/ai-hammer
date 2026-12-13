@@ -32,7 +32,7 @@ export const MCP_PROTOCOL_VERSIONS = Object.freeze(["2025-06-18", "2024-11-05"])
 export const SERVER_INFO = Object.freeze({
   name: "ai-hammer",
   title: "AI-Hammer — Source 1 map editor",
-  version: "3.0.0-hb047b"
+  version: "0.2.0"
 });
 
 const JSONRPC_ERRORS = Object.freeze({

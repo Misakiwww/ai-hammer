@@ -17,9 +17,10 @@
  */
 import {readFileSync} from "node:fs";
 import {digest,VmfError} from "./vmf-lossless.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 
-/** The one installed FGD this build is allowed to read. */
-export const INSTALLED_FGD_PATH="E:/SteamLibrary/steamapps/common/GarrysMod/bin/base.fgd";
+/** Default installed FGD discovered from the local Steam library. */
+export const INSTALLED_FGD_PATH=resolveGameSubpath("GarrysMod","bin","base.fgd");
 const MAX_FGD_BYTES=16*1024*1024;
 const HASH=/^[0-9a-f]{64}$/;
 const fail=(code,msg)=>{throw new VmfError(code,msg);};

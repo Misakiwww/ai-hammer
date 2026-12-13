@@ -4,9 +4,10 @@ import {digest,VmfError} from "./vmf-lossless.mjs";
 import {auditSourceAssetDependenciesR212} from "./source-imported-asset-manifest-r212.mjs";
 import {locateAssetInValveVpk} from "./source-vpk-model.mjs";
 import {auditInstalledSourceMounts} from "./source-mount-config-audit.mjs";
-const game="E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod";
-const css="E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike";
-const workshop="E:/SteamLibrary/steamapps/workshop/content/4000";
+import {resolveGameSubpath,resolveWorkshopDir} from "./steam-paths.mjs";
+const game=resolveGameSubpath("GarrysMod","garrysmod");
+const css=resolveGameSubpath("Counter-Strike Source","cstrike");
+const workshop=resolveWorkshopDir("4000");
 const strict=/^[a-z0-9_./-]{1,180}$/;
 const fail=(code)=>{throw new VmfError("R213_"+code,"Untrusted Source addon or asset path");};
 function safeFile(path,limit=8*1024*1024){

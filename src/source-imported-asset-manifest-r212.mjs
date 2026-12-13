@@ -3,10 +3,11 @@ import {resolve,join,dirname,basename} from "node:path";
 import {digest,parseVmf,VmfError} from "./vmf-lossless.mjs";
 import {indexValveVpkDirectory} from "./source-vpk-asset-audit.mjs";
 import {locateAssetInValveVpk} from "./source-vpk-model.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 
 const archives=Object.freeze([
- {id:"gmod-stock",index:"E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod/garrysmod_dir.vpk"},
- {id:"css-stock",index:"E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike/cstrike_pak_dir.vpk"}
+ {id:"gmod-stock",index:resolveGameSubpath("GarrysMod","garrysmod","garrysmod_dir.vpk")},
+ {id:"css-stock",index:resolveGameSubpath("Counter-Strike Source","cstrike","cstrike_pak_dir.vpk")}
 ]);
 const pathPattern=/^[a-z0-9_./-]{1,180}$/;
 const sha=/^[a-f0-9]{64}$/;

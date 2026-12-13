@@ -3,6 +3,7 @@ import {resolve,join,basename} from "node:path";
 import {spawnSync} from "node:child_process";
 import {digest,VmfError} from "./vmf-lossless.mjs";
 import {GAME_PROFILES,inspectGameToolchain,SOURCE_STAGE_NAMES} from "./source-game-toolchain.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 
 const baseName=/^candidate-[a-z0-9_-]{1,48}$/;
 const sha=/^[a-f0-9]{64}$/;
@@ -136,8 +137,8 @@ export function compileNativeCandidate({root,candidate,expectedSourceSha256,outp
   if(gameDirectory===undefined)gameDirectory=toolchain.gameDirectory;
   if(compilerDirectory===undefined)compilerDirectory=toolchain.compilerDirectory;
  }
- if(gameDirectory===undefined)gameDirectory="E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod";
- if(compilerDirectory===undefined)compilerDirectory="E:/SteamLibrary/steamapps/common/GarrysMod/bin";
+ if(gameDirectory===undefined)gameDirectory=resolveGameSubpath("GarrysMod","garrysmod");
+ if(compilerDirectory===undefined)compilerDirectory=resolveGameSubpath("GarrysMod","bin");
  if(typeof root!=="string"||typeof candidate!=="string"||
     !baseName.test(candidate.replace(/\.vmf$/,""))||!candidate.endsWith(".vmf")||
     typeof outputBase!=="string"||!baseName.test(outputBase)||

@@ -3,7 +3,8 @@ import {join} from "node:path";
 import {deflateSync} from "node:zlib";
 import {digest,VmfError} from "./vmf-lossless.mjs";
 import {indexValveVpkDirectory} from "./source-vpk-asset-audit.mjs";
-const root="E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike";
+import {resolveGameSubpath} from "./steam-paths.mjs";
+const root=resolveGameSubpath("Counter-Strike Source","cstrike");
 const sourceDir=join(root,"cstrike_pak_dir.vpk");
 const approved=Object.freeze({
  "models/props/cs_office/sofa.mdl":{vmt:"materials/models/props/cs_office/sofa.vmt",texture:"materials/models/props/cs_office/sofa.vtf"},

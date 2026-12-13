@@ -30,11 +30,12 @@ import {existsSync,mkdirSync,readFileSync,rmSync,statSync,writeFileSync} from "n
 import {join,basename} from "node:path";
 import {digest,VmfError} from "./vmf-lossless.mjs";
 import {compileNativeCandidate,inspectNativeBsp} from "./source-native-compile.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 
 export const SOURCE1_R349_COMPILE_SCHEMA="source1-r349-reproducible-compile-baseline-v1";
 export const COMPILER_NAMES=Object.freeze(["vbsp","vvis","vrad"]);
-export const DEFAULT_GAME_DIRECTORY="E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod";
-export const DEFAULT_COMPILER_DIRECTORY="E:/SteamLibrary/steamapps/common/GarrysMod/bin";
+export const DEFAULT_GAME_DIRECTORY=resolveGameSubpath("GarrysMod","garrysmod");
+export const DEFAULT_COMPILER_DIRECTORY=resolveGameSubpath("GarrysMod","bin");
 
 /** VRAD samples lightmaps and cubemaps in worker threads, so the thread count
  * changes the sampled bytes. Pinning one thread is what makes the chain

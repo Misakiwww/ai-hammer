@@ -1,11 +1,12 @@
 import {readFileSync,existsSync,lstatSync,realpathSync,statSync} from "node:fs";
 import {resolve,join} from "node:path";
 import {VmfError} from "./vmf-lossless.mjs";
+import {resolveGameSubpath} from "./steam-paths.mjs";
 const modelPattern=/^models\/[a-z0-9_/-]+\.mdl$/;
 const allowedRoots=[
- "E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod",
- "E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike",
- "E:/SteamLibrary/steamapps/common/Half-Life 2/hl2"
+ resolveGameSubpath("GarrysMod","garrysmod"),
+ resolveGameSubpath("Counter-Strike Source","cstrike"),
+ resolveGameSubpath("Half-Life 2","hl2")
 ];
 function cstr(buf,start,bound){
  const end=buf.indexOf(0,start);

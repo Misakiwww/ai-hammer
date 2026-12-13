@@ -1,5 +1,4 @@
 <div align="center">
-  <!-- 在此处放入你的项目 Logo：<img src="./assets/logo.png" alt="AI-Hammer" width="144" height="144" /> -->
   <h1>AI-Hammer</h1>
   <p>面向 AI Agent 的零依赖 Source 1 地图编辑引擎、CLI 工具与 MCP 服务器。</p>
 
@@ -43,7 +42,12 @@
 
 以下所有画面均由 [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) 一键生成（由 **Gemini 4 Neon，思考度 Medium** 驱动 AI-Hammer 制作）——一座完整的双层现代庭院展馆，包含围墙水景庭院、深挑檐平屋顶、双层落地玻璃幕墙、挑高客厅、悬挑木楼梯、二层玻璃护栏书房、吧台、13 件真实 VPK 静态家具与黄金时刻自然光照（`Alt+P` 零错误，经原生 `vbsp`/`vvis`/`vrad` 实机编译）。
 
-### 1. AI-Hammer 内置 3D 视口渲染（真实 BSP 光照 + VPK 材质与模型）
+### 1. 游戏内实机渲染（Garry's Mod，经原生 `vbsp`/`vvis`/`vrad` 编译）
+| 挑高客厅与悬挑楼梯（游戏内实机） | 庭院与落地玻璃幕墙（游戏内实机） |
+| :---: | :---: |
+| ![游戏内室内实机](./examples/courtyard-pavilion/in-game-interior.jpg) | ![游戏内室外实机](./examples/courtyard-pavilion/in-game-exterior.jpg) |
+
+### 2. AI-Hammer 内置 3D 视口渲染（离线 BSP 光照 + VPK 材质与模型）
 | 鸟瞰三分位 | 挑高客厅室内 |
 | :---: | :---: |
 | ![鸟瞰](./examples/courtyard-pavilion/exterior-aerial.png) | ![挑高客厅](./examples/courtyard-pavilion/interior-lounge.png) |
@@ -52,15 +56,10 @@
 | :---: | :---: |
 | ![庭院入口](./examples/courtyard-pavilion/exterior-entry.png) | ![南立面](./examples/courtyard-pavilion/exterior-south.png) |
 
-### 2. AI-Hammer 2D 正交工程图
-| 平面图（`XY`） | 侧立面（`XZ`） |
+### 3. AI-Hammer 2D 正交工程图
+| 平面图（`XY`，含 `.vvd` 真实家具轮廓） | 侧立面（`XZ`） |
 | :---: | :---: |
 | ![平面图 XY](./examples/courtyard-pavilion/top-xy.png) | ![侧立面 XZ](./examples/courtyard-pavilion/side-xz.png) |
-
-### 3. Hammer / Hammer++ 与游戏内实际渲染
-| Hammer / Hammer++ 编辑器实景 | 游戏内实机渲染（Garry's Mod / CS:S） |
-| :---: | :---: |
-| *用 Hammer++ 打开 `courtyard-pavilion.vmf` 截图后保存为 `examples/courtyard-pavilion/hammer-editor.png`* | *将编译好的 `.bsp` 进游戏截图后保存为 `examples/courtyard-pavilion/in-game.png`* |
 
 ---
 

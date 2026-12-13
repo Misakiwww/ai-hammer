@@ -1,5 +1,4 @@
 <div align="center">
-  <!-- Drop your project logo here: <img src="./assets/logo.png" alt="AI-Hammer" width="144" height="144" /> -->
   <h1>AI-Hammer</h1>
   <p>A zero-dependency Source 1 map editor, CLI, and MCP server built for AI agents.</p>
 
@@ -43,7 +42,12 @@ It runs on plain **Node.js `>=22`** with **zero npm dependencies** (`0 node_modu
 
 All images below were generated directly from [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) (authored by **Gemini 4 Neon, Medium reasoning** using AI-Hammer) — a playable two-storey modern courtyard pavilion with a reflecting pool, cantilevered roof, panoramic glass walls, open-riser stairs, glass-railed mezzanine, 13 real VPK static props, and golden-hour sunlight (`0 Alt+P errors`, compiled with native `vbsp`/`vvis`/`vrad`).
 
-### 1. AI-Hammer 3D Viewport Renders (BSP Lightmaps + Real VPK Assets)
+### 1. In-Game Renders (Garry's Mod, Compiled with Native `vbsp`/`vvis`/`vrad`)
+| Double-Height Lounge & Stairs (In-Game) | Courtyard & Glass Facade (In-Game) |
+| :---: | :---: |
+| ![In-Game Interior](./examples/courtyard-pavilion/in-game-interior.jpg) | ![In-Game Exterior](./examples/courtyard-pavilion/in-game-exterior.jpg) |
+
+### 2. AI-Hammer 3D Viewport Renders (Offline BSP Lightmaps + Real VPK Assets)
 | Aerial Three-Quarter | Double-Height Lounge Interior |
 | :---: | :---: |
 | ![Courtyard Pavilion Aerial](./examples/courtyard-pavilion/exterior-aerial.png) | ![Courtyard Pavilion Interior](./examples/courtyard-pavilion/interior-lounge.png) |
@@ -52,15 +56,10 @@ All images below were generated directly from [`examples/courtyard-pavilion/buil
 | :---: | :---: |
 | ![Courtyard Entry](./examples/courtyard-pavilion/exterior-entry.png) | ![South Elevation](./examples/courtyard-pavilion/exterior-south.png) |
 
-### 2. AI-Hammer 2D Orthographic Views
-| Floor Plan (`XY`) | Side Elevation (`XZ`) |
+### 3. AI-Hammer 2D Orthographic Engineering Views
+| Floor Plan (`XY` with `.vvd` Prop Silhouettes) | Side Elevation (`XZ`) |
 | :---: | :---: |
 | ![Courtyard Pavilion XY](./examples/courtyard-pavilion/top-xy.png) | ![Courtyard Pavilion XZ](./examples/courtyard-pavilion/side-xz.png) |
-
-### 3. Hammer / Hammer++ & In-Game Renders
-| Hammer / Hammer++ Editor | In-Game (Garry's Mod / CS:S) |
-| :---: | :---: |
-| *Add `examples/courtyard-pavilion/hammer-editor.png` after opening `courtyard-pavilion.vmf` in Hammer++* | *Add `examples/courtyard-pavilion/in-game.png` after launching the compiled `.bsp` in-game* |
 
 ---
 
