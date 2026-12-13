@@ -35,9 +35,9 @@ import {
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
 import { VmfError } from "../src/vmf-lossless.mjs";
-import { analyzeMapMechanisms, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
+import { analyzeMapMechanisms, discoverMinigameComponents, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
 
-function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crate.mdl" } = {}) {
+function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crate.mdl", materialName = "CONCRETE/WALL01", brushContents = 1 } = {}) {
   // Minimal valid v21 BSP with 1 worldspawn entity, 1 CS:GO weapon, 1 sprp v11 static prop
   const entText = [
     '{',
@@ -78,7 +78,7 @@ function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crat
     planeBuf.writeInt32LE(0, i * 20 + 16);
   });
 
-  const texStrData = Buffer.from("CONCRETE/WALL01\0", "utf8");
+  const texStrData = Buffer.from(`${materialName}\0`, "utf8");
   const texStrTable = Buffer.alloc(4);
   texStrTable.writeInt32LE(0, 0);
 
@@ -95,7 +95,7 @@ function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crat
   const brushBuf = Buffer.alloc(12);
   brushBuf.writeInt32LE(0, 0);
   brushBuf.writeInt32LE(6, 4);
-  brushBuf.writeInt32LE(1, 8); // CONTENTS_SOLID
+  brushBuf.writeUInt32LE(brushContents >>> 0, 8);
 
   const brushSideBuf = Buffer.alloc(6 * 8);
   for (let i = 0; i < 6; i++) {
@@ -843,4 +843,52 @@ test("Compat fixes: strip WaterLOD from non-Water VMT, repair sub-4x4 DXT VTF, r
   assert.equal((sealed.vmfText.match(/TOOLS\/TOOLSSKYBOX/g) || []).length, 36);
   assert.equal(sealed.bounds.x0, 36);
   assert.equal(sealed.bounds.x1, 164);
+});
+
+test("BSP decompile restores TOOLS/TOOLSINVISIBLELADDER when CONTENTS_LADDER brush carries TOOLS/TOOLSNODRAW texinfo", () => {
+  const bsp = buildSyntheticV21BspWithSprp({
+    materialName: "TOOLS/TOOLSNODRAW",
+    brushContents: 0x30000008, // CONTENTS_LADDER | CONTENTS_TRANSLUCENT | CONTENTS_GRATE
+  });
+
+  const dec = decompileBspToVmf(bsp);
+  assert.ok(
+    dec.vmf.includes('"material" "TOOLS/TOOLSINVISIBLELADDER"'),
+    "CONTENTS_LADDER brush with TOOLS/TOOLSNODRAW texinfo must emit TOOLS/TOOLSINVISIBLELADDER to prevent VBSP CSG wall carving"
+  );
+  assert.ok(
+    !dec.vmf.includes('"material" "TOOLS/TOOLSNODRAW"'),
+    "No face on an invisible ladder brush should remain TOOLS/TOOLSNODRAW"
+  );
+});
+
+test("discoverMinigameComponents groups anonymous buttons and cuts global bus nodes", () => {
+  const vmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    // Global broadcast bus shared by both unrelated minigames
+    'entity { "id" "10" "classname" "point_servercommand" "targetname" "global_cmd" }',
+    // Minigame A: anonymous button -> differently named motor + hurt + global bus
+    'entity { "id" "20" "classname" "func_button" "origin" "100 100 64" connections { "OnPressed" "spinner_x,Start,,0,-1" "OnPressed" "zap_zone,Enable,,0,-1" "OnPressed" "global_cmd,Command,say Go,0,-1" } }',
+    'entity { "id" "21" "classname" "func_rotating" "targetname" "spinner_x" "origin" "200 100 64" }',
+    'entity { "id" "22" "classname" "trigger_hurt" "targetname" "zap_zone" "damage" "50" "startdisabled" "1" "origin" "200 100 64" }',
+    // Minigame B: anonymous button -> door + global bus (must NOT merge with Minigame A!)
+    'entity { "id" "30" "classname" "func_button" "origin" "-500 500 64" connections { "OnPressed" "cell_gate_alpha,Open,,0,-1" "OnPressed" "global_cmd,Command,say Open,0,-1" } }',
+    'entity { "id" "31" "classname" "func_door" "targetname" "cell_gate_alpha" "origin" "-520 500 64" }',
+  ].join("\n");
+
+  const res = discoverMinigameComponents(vmf);
+  assert.equal(res.schema, "source1-minigame-components-v1");
+  assert.equal(res.cutBusNodes, 1);
+  assert.equal(res.componentCount, 2, "Global point_servercommand must not merge unrelated minigames");
+
+  const spin = res.components.find((c) => c.archetype === "SPINNING_HAZARD");
+  const door = res.components.find((c) => c.archetype === "DOOR_OR_GATE_CTRL");
+  assert.ok(spin, "Expected SPINNING_HAZARD component");
+  assert.ok(door, "Expected DOOR_OR_GATE_CTRL component");
+  assert.equal(spin.counts.anonymousButtons, 1);
+  assert.equal(spin.counts.motors, 1);
+  assert.equal(spin.counts.hurts, 1);
+  assert.equal(door.counts.anonymousButtons, 1);
+  assert.equal(door.counts.doors, 1);
 });

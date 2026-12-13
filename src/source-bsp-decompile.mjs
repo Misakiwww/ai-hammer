@@ -625,6 +625,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
      "stands for them and no dispinfo block is written"});
  }
  const fallbackMaterialForContents=(contents,allInvisible=false)=>{
+  if(contents&CONTENTS_AREAPORTAL)return "TOOLS/TOOLSAREAPORTAL";
   if(contents&CONTENTS_LADDER)return "TOOLS/TOOLSINVISIBLELADDER";
   if((contents&CONTENTS_PLAYERCLIP)&&!(contents&CONTENTS_MONSTERCLIP))return "TOOLS/TOOLSPLAYERCLIP";
   if(contents&CONTENTS_MONSTERCLIP)return "TOOLS/TOOLSCLIP";
@@ -647,7 +648,12 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   const rawName=data?strings[data.nameStringTableID]:null;
   const name=rawName?stripBspCubemapPatchMaterial(rawName):null;
   const resolved=name||fallbackMat;
-  if(fallbackMat==="TOOLS/TOOLSPLAYERCLIP"&&resolved.toUpperCase()==="TOOLS/TOOLSNODRAW"){
+  // In CS:GO BSP v21, invisible tool brushes (CONTENTS_LADDER, CONTENTS_PLAYERCLIP,
+  // CONTENTS_MONSTERCLIP, CONTENTS_AREAPORTAL) commonly store TOOLS/TOOLSNODRAW as
+  // their brushside texinfo instead of -1. Leaving them as TOOLS/TOOLSNODRAW causes
+  // VBSP to compile them as opaque CONTENTS_SOLID world brushes that CSG-carve away
+  // adjacent visible walls/ladders and expose the skybox/void!
+  if(fallbackMat!==DEFAULT_MATERIAL&&resolved.toUpperCase()==="TOOLS/TOOLSNODRAW"){
    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
   }
   return {material:resolved,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};

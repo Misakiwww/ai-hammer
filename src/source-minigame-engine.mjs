@@ -751,3 +751,376 @@ export function generateGmodMinigameProbeLua(analysis, {
     luaText: lines.join("\n"),
   };
 }
+
+const GLOBAL_BUS_CLASSES = new Set([
+  "point_servercommand",
+  "point_clientcommand",
+  "game_text",
+  "env_hudhint",
+  "logic_auto",
+  "player_weaponstrip",
+  "game_player_equip",
+  "env_fade",
+  "point_viewcontrol",
+]);
+
+const MECHANISM_INTERACTIVE_CLASSES = new Set([
+  "func_button",
+  "func_rot_button",
+  "trigger_teleport",
+  "trigger_hurt",
+  "trigger_multiple",
+  "trigger_once",
+  "trigger_push",
+  "func_rotating",
+  "func_movelinear",
+  "func_tracktrain",
+  "func_door",
+  "func_door_rotating",
+  "func_breakable",
+  "func_wall_toggle",
+  "func_brush",
+  "logic_case",
+  "logic_timer",
+  "math_counter",
+  "point_template",
+  "env_entity_maker",
+  "env_laser",
+  "env_beam",
+]);
+
+function parseOriginString(raw) {
+  if (!raw) return null;
+  const parts = String(raw).trim().split(/\s+/).map(Number);
+  if (parts.length === 3 && parts.every(Number.isFinite)) {
+    return { x: parts[0], y: parts[1], z: parts[2] };
+  }
+  return null;
+}
+
+function estimateBrushEntityCentroid(entBlock) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
+  let found = false;
+  for (const child of entBlock.children ?? []) {
+    if (child.kind !== "block" || child.name !== "solid") continue;
+    for (const side of child.children ?? []) {
+      if (side.kind !== "block" || side.name !== "side") continue;
+      for (const p of side.children ?? []) {
+        if (p.kind !== "pair" || p.key.toLowerCase() !== "plane") continue;
+        for (const m of p.value.matchAll(/\(([^)]+)\)/g)) {
+          const coords = m[1].trim().split(/\s+/).map(Number);
+          if (coords.length === 3 && coords.every(Number.isFinite)) {
+            found = true;
+            if (coords[0] < minX) minX = coords[0];
+            if (coords[0] > maxX) maxX = coords[0];
+            if (coords[1] < minY) minY = coords[1];
+            if (coords[1] > maxY) maxY = coords[1];
+            if (coords[2] < minZ) minZ = coords[2];
+            if (coords[2] > maxZ) maxZ = coords[2];
+          }
+        }
+      }
+    }
+  }
+  if (!found) return null;
+  return {
+    x: Math.round(((minX + maxX) / 2) * 10) / 10,
+    y: Math.round(((minY + maxY) / 2) * 10) / 10,
+    z: Math.round(((minZ + maxZ) / 2) * 10) / 10,
+  };
+}
+
+function classifyComponentArchetype(members) {
+  const hasMotor = members.some((m) =>
+    m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_movelinear"
+  );
+  const hasHurt = members.some((m) =>
+    (m.classname === "trigger_hurt" && m.damage > 0) || m.classname === "env_laser" || m.classname === "env_beam"
+  );
+  const hasRoulette = members.some((m) =>
+    m.classname === "logic_case" || m.classname === "logic_timer" || m.classname === "math_counter" || m.classname === "func_rotating"
+  );
+  const hasTeleport = members.some((m) => m.classname === "trigger_teleport");
+  const hasCourse = members.some((m) =>
+    m.classname === "func_breakable" || m.classname === "func_movelinear" || m.classname === "func_tracktrain" || m.classname === "trigger_push"
+  );
+  const hasDoor = members.some((m) =>
+    m.classname === "func_door" || m.classname === "func_door_rotating" || m.classname === "func_wall_toggle" || m.classname === "func_brush"
+  );
+  if (hasMotor && hasHurt) return "SPINNING_HAZARD";
+  if (hasHurt) return "HAZARD_ARENA";
+  if (hasRoulette) return "ROULETTE_OR_SPINNER";
+  if (hasTeleport) return "TELEPORT_HUB";
+  if (hasCourse) return "COURSE_OR_OBSTACLE";
+  if (hasDoor) return "DOOR_OR_GATE_CTRL";
+  return "INTERACTIVE_CLUSTER";
+}
+
+/**
+ * Name-agnostic minigame & mechanism discovery via bus-stripped Entity I/O Graph
+ * Connected Components + archetype classification.
+ *
+ * Unlike prefix-based clustering, this groups anonymous buttons, differently-named
+ * relays/hurts/motors, and multi-stage logic chains purely from their real IO and
+ * entity-reference topology while cutting global broadcast bus nodes so unrelated
+ * minigames never collapse into one giant component.
+ */
+export function discoverMinigameComponents(vmfInput) {
+  const buf = vmfInput instanceof Uint8Array ? vmfInput : Buffer.from(String(vmfInput), "utf8");
+  const parsed = parseVmf(buf);
+
+  const nodes = [];
+  const byName = new Map();
+
+  for (let i = 0; i < parsed.entities.length; i++) {
+    const ent = parsed.entities[i];
+    const pm = getPairMap(ent);
+    const classname = (pm.get("classname")?.value ?? "").trim().toLowerCase();
+    const targetname = (pm.get("targetname")?.value ?? "").trim();
+    const targetnameLower = targetname.toLowerCase();
+    const origin = parseOriginString(pm.get("origin")?.value) ?? estimateBrushEntityCentroid(ent);
+    const connections = [];
+    const templateTargets = [];
+
+    for (const child of ent.children ?? []) {
+      if (child.kind === "pair" && classname === "point_template" && /^template\d+$/i.test(child.key) && child.value.trim()) {
+        templateTargets.push(child.value.trim());
+      } else if (child.kind === "block" && child.name === "connections") {
+        for (const conn of child.children ?? []) {
+          if (conn.kind !== "pair") continue;
+          const io = parseIoPayload(conn.value);
+          connections.push({
+            output: conn.key,
+            target: io.target,
+            targetLower: io.target.toLowerCase(),
+            input: io.input,
+            param: io.param,
+            delay: Number(io.delay || 0) || 0,
+          });
+        }
+      }
+    }
+
+    const node = {
+      idx: i,
+      id: pm.get("id")?.value ?? String(i),
+      classname,
+      targetname,
+      targetnameLower,
+      origin,
+      damage: Number(pm.get("damage")?.value ?? "0") || 0,
+      startDisabled: (pm.get("startdisabled")?.value ?? "0") === "1",
+      spawnflags: Number(pm.get("spawnflags")?.value ?? "0") || 0,
+      target: (pm.get("target")?.value ?? "").trim(),
+      parentname: (pm.get("parentname")?.value ?? "").trim(),
+      filtername: (pm.get("filtername")?.value ?? "").trim(),
+      entityTemplate: (pm.get("entitytemplate")?.value ?? "").trim(),
+      templateTargets,
+      connections,
+    };
+    nodes.push(node);
+    if (targetnameLower) {
+      if (!byName.has(targetnameLower)) byName.set(targetnameLower, []);
+      byName.get(targetnameLower).push(i);
+    }
+  }
+
+  const resolveTargets = (rawTarget) => {
+    const t = String(rawTarget ?? "").trim().toLowerCase();
+    if (!t || RESERVED_IO_TARGETS.has(t)) return [];
+    if (t.endsWith("*")) {
+      const prefix = t.slice(0, -1);
+      if (!prefix) return [];
+      const out = [];
+      for (const [name, idxs] of byName.entries()) {
+        if (name.startsWith(prefix)) out.push(...idxs);
+      }
+      return out;
+    }
+    return byName.get(t) ?? [];
+  };
+
+  // Pass 1: count incoming degree to detect global sound/FX bus nodes
+  const inDegree = new Int32Array(nodes.length);
+  for (const n of nodes) {
+    const refs = new Set();
+    for (const c of n.connections) {
+      for (const dst of resolveTargets(c.targetLower)) refs.add(dst);
+    }
+    for (const refName of [n.target, n.parentname, n.filtername, n.entityTemplate, ...n.templateTargets]) {
+      for (const dst of resolveTargets(refName)) refs.add(dst);
+    }
+    for (const dst of refs) {
+      if (dst !== n.idx) inDegree[dst]++;
+    }
+  }
+
+  const isBusNode = (n) => {
+    if (GLOBAL_BUS_CLASSES.has(n.classname)) return true;
+    if ((n.classname === "ambient_generic" || n.classname === "env_soundscape") && inDegree[n.idx] >= 4) return true;
+    return false;
+  };
+
+  // Pass 2: build undirected graph excluding bus cut-vertices
+  const adj = Array.from({ length: nodes.length }, () => new Set());
+  let cutBusNodes = 0;
+  for (const n of nodes) {
+    if (isBusNode(n)) {
+      cutBusNodes++;
+      continue;
+    }
+    const targets = [];
+    for (const c of n.connections) targets.push(...resolveTargets(c.targetLower));
+    for (const refName of [n.target, n.parentname, n.filtername, n.entityTemplate, ...n.templateTargets]) {
+      targets.push(...resolveTargets(refName));
+    }
+    for (const dst of targets) {
+      if (dst === n.idx || isBusNode(nodes[dst])) continue;
+      adj[n.idx].add(dst);
+      adj[dst].add(n.idx);
+    }
+  }
+
+  // Pass 3: BFS connected components
+  const visited = new Uint8Array(nodes.length);
+  const components = [];
+
+  for (let i = 0; i < nodes.length; i++) {
+    if (visited[i] || isBusNode(nodes[i])) continue;
+    const queue = [i];
+    visited[i] = 1;
+    const memberIdxs = [];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      memberIdxs.push(cur);
+      for (const nxt of adj[cur]) {
+        if (!visited[nxt]) {
+          visited[nxt] = 1;
+          queue.push(nxt);
+        }
+      }
+    }
+    const members = memberIdxs.map((idx) => nodes[idx]);
+    const hasInteractive = members.some((m) => MECHANISM_INTERACTIVE_CLASSES.has(m.classname));
+    if (!hasInteractive) continue;
+
+    // Require either multi-entity wiring OR a standalone active mechanism (teleport, hurt, button with IO, breakable)
+    const isStandaloneRelevant =
+      members.length > 1 ||
+      members.some((m) =>
+        m.classname === "trigger_teleport" ||
+        (m.classname === "trigger_hurt" && m.damage > 0) ||
+        ((m.classname === "func_button" || m.classname === "func_rot_button") && m.connections.length > 0)
+      );
+    if (!isStandaloneRelevant) continue;
+
+    const archetype = classifyComponentArchetype(members);
+    const origins = members.map((m) => m.origin).filter(Boolean);
+    const centroid = origins.length
+      ? {
+          x: Math.round((origins.reduce((s, p) => s + p.x, 0) / origins.length) * 10) / 10,
+          y: Math.round((origins.reduce((s, p) => s + p.y, 0) / origins.length) * 10) / 10,
+          z: Math.round((origins.reduce((s, p) => s + p.z, 0) / origins.length) * 10) / 10,
+        }
+      : null;
+
+    const buttons = members.filter((m) => m.classname === "func_button" || m.classname === "func_rot_button");
+    const anonymousButtons = buttons.filter((b) => !b.targetname);
+    const teleports = members.filter((m) => m.classname === "trigger_teleport");
+    const hurts = members.filter((m) => m.classname === "trigger_hurt" && m.damage > 0);
+    const motors = members.filter((m) =>
+      m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_movelinear"
+    );
+    const doors = members.filter((m) => m.classname === "func_door" || m.classname === "func_door_rotating");
+    const breakables = members.filter((m) => m.classname === "func_breakable");
+    const logic = members.filter((m) => m.classname.startsWith("logic_") || m.classname === "math_counter");
+
+    // Pick a human-readable label without relying on naming for discovery
+    const namedMembers = members.map((m) => m.targetname).filter(Boolean);
+    const prefixFreq = new Map();
+    for (const nm of namedMembers) {
+      const pfx = extractPrefix(nm) ?? nm.toLowerCase();
+      prefixFreq.set(pfx, (prefixFreq.get(pfx) ?? 0) + 1);
+    }
+    const topLabel = [...prefixFreq.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    const label = topLabel || `anon_${archetype.toLowerCase()}${centroid ? `@${Math.round(centroid.x)},${Math.round(centroid.y)}` : ""}`;
+
+    components.push({
+      archetype,
+      label,
+      centroid,
+      counts: {
+        total: members.length,
+        buttons: buttons.length,
+        anonymousButtons: anonymousButtons.length,
+        teleports: teleports.length,
+        hurts: hurts.length,
+        motors: motors.length,
+        doors: doors.length,
+        breakables: breakables.length,
+        logic: logic.length,
+      },
+      buttons: buttons.map((b) => ({
+        id: b.id,
+        classname: b.classname,
+        targetname: b.targetname,
+        origin: b.origin,
+        io: b.connections,
+      })),
+      teleports: teleports.map((t) => ({
+        id: t.id,
+        targetname: t.targetname,
+        origin: t.origin,
+        target: t.target,
+        startDisabled: t.startDisabled,
+        filtername: t.filtername,
+        spawnflags: t.spawnflags,
+      })),
+      hurts: hurts.map((h) => ({
+        id: h.id,
+        targetname: h.targetname,
+        origin: h.origin,
+        damage: h.damage,
+        startDisabled: h.startDisabled,
+      })),
+      motors: motors.map((m) => ({
+        id: m.id,
+        classname: m.classname,
+        targetname: m.targetname,
+        origin: m.origin,
+      })),
+      doors: doors.map((d) => ({
+        id: d.id,
+        classname: d.classname,
+        targetname: d.targetname,
+        origin: d.origin,
+      })),
+      entityNames: [...new Set(namedMembers)],
+    });
+  }
+
+  // Sort by complexity descending (largest minigames first)
+  components.sort((a, b) => b.counts.total - a.counts.total || a.label.localeCompare(b.label));
+  components.forEach((c, idx) => {
+    c.componentId = `comp_${String(idx + 1).padStart(2, "0")}`;
+  });
+
+  const byArchetype = {};
+  for (const c of components) {
+    byArchetype[c.archetype] = (byArchetype[c.archetype] ?? 0) + 1;
+  }
+
+  return {
+    schema: "source1-minigame-components-v1",
+    totalEntities: nodes.length,
+    cutBusNodes,
+    componentCount: components.length,
+    byArchetype,
+    components,
+  };
+}
