@@ -41,7 +41,7 @@ It runs on plain **Node.js `>=22`** with **zero npm dependencies** (`0 node_modu
 
 ## Showcase
 
-All images below were generated directly from [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) — a playable two-storey modern courtyard pavilion with a reflecting pool, cantilevered roof, panoramic glass walls, open-riser stairs, glass-railed mezzanine, 13 real VPK static props, and golden-hour sunlight (`0 Alt+P errors`, compiled with native `vbsp`/`vvis`/`vrad`).
+All images below were generated directly from [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) (authored by **Gemini 4 Neon, Medium reasoning** using AI-Hammer) — a playable two-storey modern courtyard pavilion with a reflecting pool, cantilevered roof, panoramic glass walls, open-riser stairs, glass-railed mezzanine, 13 real VPK static props, and golden-hour sunlight (`0 Alt+P errors`, compiled with native `vbsp`/`vvis`/`vrad`).
 
 ### 1. AI-Hammer 3D Viewport Renders (BSP Lightmaps + Real VPK Assets)
 | Aerial Three-Quarter | Double-Height Lounge Interior |

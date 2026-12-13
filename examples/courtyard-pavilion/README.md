@@ -1,6 +1,6 @@
 # Modern Courtyard Pavilion Example
 
-A playable two-storey modern courtyard pavilion generated entirely through **AI-Hammer**'s API ([`build.mjs`](./build.mjs)) — featuring a walled courtyard with a reflecting pool, deep cantilevered roof overhang, panoramic glass curtain walls, a double-height living room, open-riser timber stairs, a glass-railed mezzanine study, a lounge counter, 13 grounded VPK static props (real `.vvd` mesh placement), golden-hour `light_environment`, interior warm lights, and `env_cubemap` probes.
+A playable two-storey modern courtyard pavilion authored by **Gemini 4 Neon (Medium reasoning)** using **AI-Hammer**'s API ([`build.mjs`](./build.mjs)) — featuring a walled courtyard with a reflecting pool, deep cantilevered roof overhang, panoramic glass curtain walls, a double-height living room, open-riser timber stairs, a glass-railed mezzanine study, a lounge counter, 13 grounded VPK static props (real `.vvd` mesh placement), golden-hour `light_environment`, interior warm lights, and `env_cubemap` probes.
 
 - **0 `Alt+P` errors, 0 warnings**
 - **108 brushes, 13 real VPK `.mdl`/`.vvd` static props**

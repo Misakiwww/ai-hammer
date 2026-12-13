@@ -41,7 +41,7 @@
 
 ## 效果展示
 
-以下所有画面均由 [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) 一键生成——一座完整的双层现代庭院展馆，包含围墙水景庭院、深挑檐平屋顶、双层落地玻璃幕墙、挑高客厅、悬挑木楼梯、二层玻璃护栏书房、吧台、13 件真实 VPK 静态家具与黄金时刻自然光照（`Alt+P` 零错误，经原生 `vbsp`/`vvis`/`vrad` 实机编译）。
+以下所有画面均由 [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) 一键生成（由 **Gemini 4 Neon，思考度 Medium** 驱动 AI-Hammer 制作）——一座完整的双层现代庭院展馆，包含围墙水景庭院、深挑檐平屋顶、双层落地玻璃幕墙、挑高客厅、悬挑木楼梯、二层玻璃护栏书房、吧台、13 件真实 VPK 静态家具与黄金时刻自然光照（`Alt+P` 零错误，经原生 `vbsp`/`vvis`/`vrad` 实机编译）。
 
 ### 1. AI-Hammer 内置 3D 视口渲染（真实 BSP 光照 + VPK 材质与模型）
 | 鸟瞰三分位 | 挑高客厅室内 |
