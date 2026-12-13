@@ -754,3 +754,29 @@ test("ensureSkyboxAssets synthesizes valid 6-face VMT + VTF v7.2 when a CS:GO sk
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("createCompilerGameOverlay links asset subdirs into |gameinfo_path|. for reliable vbsp/vrad mounting", async () => {
+  const { createCompilerGameOverlay } = await import("../src/core/compiler.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-overlay-"));
+  try {
+    const baseGame = join(dir, "basegame");
+    const assetDir = join(dir, "assets");
+    const outDir = join(dir, "overlay");
+    mkdirSync(baseGame, { recursive: true });
+    mkdirSync(join(assetDir, "materials", "custom"), { recursive: true });
+    writeFileSync(join(assetDir, "materials", "custom", "wall.vmt"), '"LightmappedGeneric" { "$basetexture" "custom/wall" }\n');
+    writeFileSync(join(baseGame, "gameinfo.txt"), '"GameInfo"\n{\n\tFileSystem\n\t{\n\t\tSearchPaths\n\t\t{\n\t\t\tgame\t|gameinfo_path|.\n\t\t}\n\t}\n}\n');
+
+    const res = createCompilerGameOverlay({
+      baseGameDirectory: baseGame,
+      assetDirs: [assetDir],
+      outDir,
+    });
+    assert.ok(res.linkedSubdirs.includes("materials"));
+    assert.equal(existsSync(join(outDir, "materials", "custom", "wall.vmt")), true);
+    const gi = readFileSync(res.gameinfoPath, "utf8");
+    assert.ok(gi.includes("|gameinfo_path|."));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

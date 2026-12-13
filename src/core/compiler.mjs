@@ -1,4 +1,4 @@
-import {readFileSync,readdirSync,existsSync,writeFileSync,mkdirSync,lstatSync,copyFileSync} from "node:fs";
+import {readFileSync,readdirSync,existsSync,writeFileSync,mkdirSync,lstatSync,copyFileSync,symlinkSync,unlinkSync,rmdirSync} from "node:fs";
 import {join,resolve,basename,relative} from "node:path";
 import {spawnSync} from "node:child_process";
 import {VmfError,digest} from "../vmf-lossless.mjs";
@@ -725,12 +725,40 @@ export function createCompilerGameOverlay({baseGameDirectory,assetDirs=[],outDir
  text=text.replace(new RegExp(`(^|[\\t ])${baseFolderName.replace(/[.*+?^${}()|[\]\\]/g,"\\$&")}(?=[/\\\\\\r\\n\\t ]|$)`,"gim"),
   (_,lead)=>lead+absBase.replaceAll("\\","/"));
 
- const mountLines=[];
+ const mountLines=["\t\t\tgame+mod\t\t\t|gameinfo_path|."];
+ const validAssetDirs=[];
  for(const dir of assetDirs){
   if(!dir||!existsSync(dir))continue;
-  mountLines.push(`\t\t\tgame+mod\t\t\t"${resolve(dir).replaceAll("\\","/")}"`);
+  const absAsset=resolve(dir);
+  validAssetDirs.push(absAsset);
+  mountLines.push(`\t\t\tgame+mod\t\t\t"${absAsset}"`);
  }
- mountLines.push(`\t\t\tgame+mod\t\t\t"${absBase.replaceAll("\\","/")}"`);
+ mountLines.push(`\t\t\tgame+mod\t\t\t"${absBase}"`);
+
+ // Source 1 vbsp/vrad on Windows reliably searches `|gameinfo_path|.` (the -game
+ // overlay directory itself) even when cross-drive SearchPaths entries are ignored.
+ // Link standard asset subdirectories directly into outDir via directory junctions.
+ const linkedSubdirs=[];
+ const ASSET_SUBDIRS=["materials","models","sound","scripts","particles","resource"];
+ if(validAssetDirs.length>0){
+  const primaryAssetDir=validAssetDirs[0];
+  for(const sub of ASSET_SUBDIRS){
+   const srcSub=join(primaryAssetDir,sub);
+   if(!existsSync(srcSub))continue;
+   const dstSub=join(absOut,sub);
+   try{
+    const st=lstatSync(dstSub);
+    if(st.isSymbolicLink()){
+     if(process.platform==="win32")rmdirSync(dstSub);
+     else unlinkSync(dstSub);
+    }else{
+     continue;
+    }
+   }catch{}
+   symlinkSync(srcSub,dstSub,process.platform==="win32"?"junction":"dir");
+   linkedSubdirs.push(sub);
+  }
+ }
 
  const searchPathsRe=/(SearchPaths\s*\{)/i;
  if(!searchPathsRe.test(text))
@@ -743,7 +771,8 @@ export function createCompilerGameOverlay({baseGameDirectory,assetDirs=[],outDir
   schema:"source1-compiler-overlay-v1",
   overlayDir:absOut,
   gameinfoPath,
-  mountedAssetDirs:assetDirs.filter(d=>d&&existsSync(d)).map(d=>resolve(d))
+  mountedAssetDirs:validAssetDirs,
+  linkedSubdirs
  };
 }
 
