@@ -41,22 +41,26 @@ It runs on plain **Node.js `>=22`** with **zero npm dependencies** (`0 node_modu
 
 ## Showcase
 
-See [`examples/demo-room/`](./examples/demo-room/README.md) for the reproducible batch script and `.vmf` output.
+All images below were generated directly from [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) — a playable two-storey modern courtyard pavilion with a reflecting pool, cantilevered roof, panoramic glass walls, open-riser stairs, glass-railed mezzanine, 13 real VPK static props, and golden-hour sunlight (`0 Alt+P errors`, compiled with native `vbsp`/`vvis`/`vrad`).
 
-### 1. AI-Hammer 2D Orthographic Views
-| Top View (`XY`) | Side Elevation (`XZ`) |
+### 1. AI-Hammer 3D Viewport Renders (BSP Lightmaps + Real VPK Assets)
+| Aerial Three-Quarter | Double-Height Lounge Interior |
 | :---: | :---: |
-| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
+| ![Courtyard Pavilion Aerial](./examples/courtyard-pavilion/exterior-aerial.png) | ![Courtyard Pavilion Interior](./examples/courtyard-pavilion/interior-lounge.png) |
 
-### 2. AI-Hammer 3D Viewport Renders
-| 3D View A | 3D View B |
+| Courtyard Entry & Stairs | South Elevation |
 | :---: | :---: |
-| ![Demo Room 3D View 1](./examples/demo-room/view3d-1.png) | ![Demo Room 3D View 2](./examples/demo-room/view3d-2.png) |
+| ![Courtyard Entry](./examples/courtyard-pavilion/exterior-entry.png) | ![South Elevation](./examples/courtyard-pavilion/exterior-south.png) |
+
+### 2. AI-Hammer 2D Orthographic Views
+| Floor Plan (`XY`) | Side Elevation (`XZ`) |
+| :---: | :---: |
+| ![Courtyard Pavilion XY](./examples/courtyard-pavilion/top-xy.png) | ![Courtyard Pavilion XZ](./examples/courtyard-pavilion/side-xz.png) |
 
 ### 3. Hammer / Hammer++ & In-Game Renders
 | Hammer / Hammer++ Editor | In-Game (Garry's Mod / CS:S) |
 | :---: | :---: |
-| *Add `examples/demo-room/hammer-editor.png` after opening `demo-room.vmf` in Hammer++* | *Add `examples/demo-room/in-game.png` after launching the compiled `.bsp` in-game* |
+| *Add `examples/courtyard-pavilion/hammer-editor.png` after opening `courtyard-pavilion.vmf` in Hammer++* | *Add `examples/courtyard-pavilion/in-game.png` after launching the compiled `.bsp` in-game* |
 
 ---
 
@@ -91,11 +95,10 @@ npm test
 }
 ```
 
-### 3. Generate a map from the CLI
+### 3. Build the example pavilion map
 
 ```bash
-node bin/ai-hammer.mjs new examples/demo-room/demo-room.vmf
-node bin/ai-hammer.mjs batch --vmf examples/demo-room/demo-room.vmf --input-file examples/demo-room/ops.json --save
+node examples/courtyard-pavilion/build.mjs
 ```
 
 ---

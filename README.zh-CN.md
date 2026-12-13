@@ -41,22 +41,26 @@
 
 ## 效果展示
 
-完整可复现脚本和 `.vmf` 见 [`examples/demo-room/`](./examples/demo-room/README.md)。
+以下所有画面均由 [`examples/courtyard-pavilion/build.mjs`](./examples/courtyard-pavilion/build.mjs) 一键生成——一座完整的双层现代庭院展馆，包含围墙水景庭院、深挑檐平屋顶、双层落地玻璃幕墙、挑高客厅、悬挑木楼梯、二层玻璃护栏书房、吧台、13 件真实 VPK 静态家具与黄金时刻自然光照（`Alt+P` 零错误，经原生 `vbsp`/`vvis`/`vrad` 实机编译）。
 
-### 1. AI-Hammer 2D 正交工程图
-| 俯视图（`XY`） | 正视图（`XZ`） |
+### 1. AI-Hammer 内置 3D 视口渲染（真实 BSP 光照 + VPK 材质与模型）
+| 鸟瞰三分位 | 挑高客厅室内 |
 | :---: | :---: |
-| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
+| ![鸟瞰](./examples/courtyard-pavilion/exterior-aerial.png) | ![挑高客厅](./examples/courtyard-pavilion/interior-lounge.png) |
 
-### 2. AI-Hammer 内置 3D 视口渲染
-| 3D 视角 A | 3D 视角 B |
+| 庭院入口与楼梯 | 南立面全景 |
 | :---: | :---: |
-| ![Demo Room 3D View 1](./examples/demo-room/view3d-1.png) | ![Demo Room 3D View 2](./examples/demo-room/view3d-2.png) |
+| ![庭院入口](./examples/courtyard-pavilion/exterior-entry.png) | ![南立面](./examples/courtyard-pavilion/exterior-south.png) |
+
+### 2. AI-Hammer 2D 正交工程图
+| 平面图（`XY`） | 侧立面（`XZ`） |
+| :---: | :---: |
+| ![平面图 XY](./examples/courtyard-pavilion/top-xy.png) | ![侧立面 XZ](./examples/courtyard-pavilion/side-xz.png) |
 
 ### 3. Hammer / Hammer++ 与游戏内实际渲染
 | Hammer / Hammer++ 编辑器实景 | 游戏内实机渲染（Garry's Mod / CS:S） |
 | :---: | :---: |
-| *用 Hammer++ 打开 `demo-room.vmf` 截图后保存为 `examples/demo-room/hammer-editor.png`* | *将编译好的 `.bsp` 进游戏截图后保存为 `examples/demo-room/in-game.png`* |
+| *用 Hammer++ 打开 `courtyard-pavilion.vmf` 截图后保存为 `examples/courtyard-pavilion/hammer-editor.png`* | *将编译好的 `.bsp` 进游戏截图后保存为 `examples/courtyard-pavilion/in-game.png`* |
 
 ---
 
@@ -91,11 +95,10 @@ npm test
 }
 ```
 
-### 3. 用命令行生成示例地图
+### 3. 一键生成双层现代庭院展馆示例
 
 ```bash
-node bin/ai-hammer.mjs new examples/demo-room/demo-room.vmf
-node bin/ai-hammer.mjs batch --vmf examples/demo-room/demo-room.vmf --input-file examples/demo-room/ops.json --save
+node examples/courtyard-pavilion/build.mjs
 ```
 
 ---
