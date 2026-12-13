@@ -27,6 +27,7 @@ import {
   auditSoundscapesParticlesAndModels,
   downgradeAdvancedCsgoVmt,
   discoverLocalSteamVpks,
+  ensureSkyboxAssets,
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
@@ -724,6 +725,31 @@ test("compileMap forwards custom stageTimeouts and maxBuffer to launcher", async
     assert.equal(res.ok, true);
     assert.deepEqual(seen.stageTimeouts, { vbsp: 400000, vvis: 900000, vrad: 1200000 });
     assert.equal(seen.maxBuffer, 32 * 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ensureSkyboxAssets synthesizes valid 6-face VMT + VTF v7.2 when a CS:GO skybox is missing", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-skybox-"));
+  try {
+    const vmf = 'world { "id" "1" "classname" "worldspawn" "skyname" "nonexistent_dark_sky_test" }';
+    const res = ensureSkyboxAssets({ vmfText: vmf, assetDir: dir, extraVpkDirs: [] });
+    assert.equal(res.skyname, "nonexistent_dark_sky_test");
+    assert.equal(res.status, "SYNTHESIZED_FALLBACK");
+    assert.equal(res.synthesizedFaces, 6);
+    for (const face of ["up", "dn", "lf", "rt", "ft", "bk"]) {
+      assert.equal(existsSync(join(dir, "materials", "skybox", `nonexistent_dark_sky_test${face}.vmt`)), true);
+    }
+    const vtfBuf = readFileSync(join(dir, "materials", "skybox", "nonexistent_dark_sky_test_fallback.vtf"));
+    assert.equal(vtfBuf.toString("ascii", 0, 4), "VTF\0");
+    assert.equal(vtfBuf.readUInt32LE(4), 7);
+    assert.equal(vtfBuf.readUInt32LE(8), 2);
+
+    // Calling again is a no-op (ALREADY_PRESENT)
+    const second = ensureSkyboxAssets({ vmfText: vmf, assetDir: dir, extraVpkDirs: [] });
+    assert.equal(second.status, "ALREADY_PRESENT");
+    assert.equal(second.synthesizedFaces, 0);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -508,3 +508,131 @@ export function recoverMissingAssetsFromLocalVpks({
     stillMissing: [...wanted].sort(),
   };
 }
+
+const SKYBOX_FACES = ["up", "dn", "lf", "rt", "ft", "bk"];
+
+/**
+ * Build a minimal valid uncompressed RGBA8888 VTF v7.2 (4x4, 1 mipmap) filled
+ * with a solid RGB color. Used as a deterministic fallback when a map references
+ * a CS:GO-only skybox (e.g. `black`) unavailable in the target game's VPKs.
+ */
+function buildSolidVtf72(r = 0, g = 0, b = 0) {
+  const width = 4;
+  const height = 4;
+  const headerSize = 80;
+  const pixelBytes = width * height * 4;
+  const buf = Buffer.alloc(headerSize + pixelBytes, 0);
+  buf.write("VTF\0", 0, "ascii");
+  buf.writeUInt32LE(7, 4);        // version major
+  buf.writeUInt32LE(2, 8);        // version minor (7.2 universal Source 1)
+  buf.writeUInt32LE(headerSize, 12);
+  buf.writeUInt16LE(width, 16);
+  buf.writeUInt16LE(height, 18);
+  buf.writeUInt32LE(0x0000000C, 20); // CLAMPS | CLAMPT (prevent skybox seams)
+  buf.writeUInt16LE(1, 24);       // frames
+  buf.writeUInt16LE(0, 26);       // firstFrame
+  // reflectivity (32..44)
+  buf.writeFloatLE(r / 255, 32);
+  buf.writeFloatLE(g / 255, 36);
+  buf.writeFloatLE(b / 255, 40);
+  buf.writeFloatLE(1.0, 48);      // bumpmapScale
+  buf.writeUInt32LE(0, 52);       // IMAGE_FORMAT_RGBA8888 = 0
+  buf.writeUInt8(1, 56);          // mipmapCount = 1
+  buf.writeUInt32LE(0xFFFFFFFF, 57); // lowResImageFormat = NONE
+  buf.writeUInt8(0, 61);          // lowResWidth
+  buf.writeUInt8(0, 62);          // lowResHeight
+  buf.writeUInt16LE(1, 63);       // depth = 1
+  for (let i = 0; i < width * height; i++) {
+    const off = headerSize + i * 4;
+    buf[off] = r;
+    buf[off + 1] = g;
+    buf[off + 2] = b;
+    buf[off + 3] = 255;
+  }
+  return buf;
+}
+
+/**
+ * Ensure all 6 skybox faces referenced by a VMF's `world.skyname` exist in
+ * `assetDir` (or are recovered from local Steam VPKs). When a CS:GO-only skybox
+ * like `black` is absent from every local VPK, synthesizes clean 6-face VMTs +
+ * a valid VTF v7.2 so `vbsp` can build the default cubemap with zero errors.
+ */
+export function ensureSkyboxAssets({
+  vmfText,
+  assetDir,
+  extraVpkDirs = [],
+  dryRun = false,
+} = {}) {
+  const m = String(vmfText || "").match(/"skyname"\s+"([^"]+)"/i);
+  const skyname = m ? m[1].trim() : null;
+  if (!skyname) {
+    return { schema: PORTING_EXTENSIONS_SCHEMA, skyname: null, status: "NO_SKYNAME", recoveredCount: 0, synthesizedFaces: 0 };
+  }
+  const absDir = resolve(assetDir);
+  const missingVmtPaths = [];
+  const wantedVpkPaths = [];
+  for (const face of SKYBOX_FACES) {
+    const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
+    if (!existsSync(join(absDir, vmtRel))) {
+      missingVmtPaths.push(vmtRel);
+      wantedVpkPaths.push(vmtRel, `materials/skybox/${skyname}${face}.vtf`);
+    }
+  }
+  if (missingVmtPaths.length === 0) {
+    return { schema: PORTING_EXTENSIONS_SCHEMA, skyname, status: "ALREADY_PRESENT", recoveredCount: 0, synthesizedFaces: 0 };
+  }
+
+  // First try recovering from local Steam VPKs (GMod / CS:S / HL2 / CS:GO)
+  const vpkRes = recoverMissingAssetsFromLocalVpks({
+    missingPaths: wantedVpkPaths,
+    extraVpkDirs,
+    outAssetDir: absDir,
+    dryRun,
+  });
+
+  // Check which faces are still missing after VPK recovery
+  const stillMissingFaces = SKYBOX_FACES.filter((face) => {
+    const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
+    return !existsSync(join(absDir, vmtRel)) && !vpkRes.recovered.some((r) => r.path === vmtRel.toLowerCase());
+  });
+
+  if (stillMissingFaces.length === 0) {
+    return {
+      schema: PORTING_EXTENSIONS_SCHEMA,
+      skyname,
+      status: "RECOVERED_FROM_VPK",
+      recoveredCount: vpkRes.recoveredCount,
+      synthesizedFaces: 0,
+    };
+  }
+
+  // Synthesize solid fallback skybox faces for missing CS:GO-only skyboxes
+  const lower = skyname.toLowerCase();
+  const isDark = lower === "black" || lower.includes("black") || lower.includes("night") || lower.includes("dark") || lower.includes("space");
+  const rgb = isDark ? [4, 4, 6] : [132, 168, 212];
+  const baseTexRel = `skybox/${skyname}_fallback`;
+  if (!dryRun) {
+    const vtfPath = join(absDir, "materials", `${baseTexRel}.vtf`);
+    mkdirSync(dirname(vtfPath), { recursive: true });
+    writeFileSync(vtfPath, buildSolidVtf72(rgb[0], rgb[1], rgb[2]));
+    for (const face of stillMissingFaces) {
+      const vmtPath = join(absDir, "materials", "skybox", `${skyname}${face}.vmt`);
+      mkdirSync(dirname(vmtPath), { recursive: true });
+      writeFileSync(
+        vmtPath,
+        `"UnlitGeneric"\n{\n\t"$basetexture" "${baseTexRel}"\n\t"$nofog" "1"\n\t"$ignorez" "1"\n}\n`,
+        "utf8"
+      );
+    }
+  }
+
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    skyname,
+    status: "SYNTHESIZED_FALLBACK",
+    recoveredCount: vpkRes.recoveredCount,
+    synthesizedFaces: stillMissingFaces.length,
+    rgb,
+  };
+}
