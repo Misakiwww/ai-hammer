@@ -659,8 +659,8 @@ export function packAssetDirectoryIntoBsp({bspPath,assetDir,outBspPath=null,dryR
    if(ent.isDirectory())walk(full);
    else if(ent.isFile()){
     const rel=relative(absAssetDir,full).replaceAll("\\","/").replace(/^\/+/,"").toLowerCase();
-    // Skip CS:GO-only / compiler-only / temp files rejected or bloated in GMod BSP pakfile
-    if(!rel||rel.includes("..")||rel.includes(".gmodtmp.")||rel==="gameinfo.txt"||rel==="detail.vbsp"||rel.endsWith(".vbsp")||/^maps\/.*\.kv$/.test(rel)||/^resource\/overviews\/.*\.dds$/.test(rel))continue;
+    // Skip CS:GO-only / compiler-only / temp / non-whitelisted files rejected in GMod BSP pakfile
+    if(!rel||rel.includes("..")||rel.includes(".gmodtmp.")||rel==="gameinfo.txt"||rel==="detail.vbsp"||rel.endsWith(".vbsp")||/^maps\/.*\.kv$/.test(rel)||/^resource\/overviews\/.*\.dds$/.test(rel)||(/^materials\//.test(rel)&&!rel.endsWith(".vmt")&&!rel.endsWith(".vtf")))continue;
     fileMap.set(rel,readFileSync(full));
    }
   }

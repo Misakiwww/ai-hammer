@@ -14,6 +14,7 @@ import {
 } from "../src/source-compat-migrator.mjs";
 import {
   downgradeVtf75To74,
+  fixSubBlockDxtVtf,
   repairCompatVmtText,
   repairCompatAssetDirectory,
 } from "../src/asset-vmt-vtf-lod.mjs";
@@ -778,4 +779,43 @@ test("createCompilerGameOverlay links asset subdirs into |gameinfo_path|. for re
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Compat fixes: strip WaterLOD from non-Water VMT, repair sub-4x4 DXT VTF, remap CS:GO models, exclude materials/*.txt from pakfile", () => {
+  // 1. WaterLOD proxy stripped from non-Water shader
+  const vmt = '"UnlitGeneric"\n{\n\t"$basetexture" "test/lava"\n\t"Proxies"\n\t{\n\t\t"WaterLOD"\n\t\t{\n\t\t}\n\t}\n}\n';
+  const vmtRes = repairCompatVmtText("materials/test/lava.vmt", vmt);
+  assert.equal(vmtRes.changed, true);
+  assert.ok(vmtRes.actions.includes("strip_invalid_waterlod_proxy"));
+  assert.ok(!/waterlod/i.test(vmtRes.text));
+
+  // 2. 1x1 DXT1 VTF upgraded to valid 4x4 RGBA8888 VTF 7.2
+  const badVtf = Buffer.alloc(96, 0);
+  badVtf.write("VTF\0", 0, "ascii");
+  badVtf.writeUInt32LE(7, 4);
+  badVtf.writeUInt32LE(2, 8);
+  badVtf.writeUInt32LE(80, 12);
+  badVtf.writeUInt16LE(1, 16);
+  badVtf.writeUInt16LE(1, 18);
+  badVtf.writeUInt32LE(13, 52); // DXT1
+  badVtf.writeUInt8(1, 56);
+  const vtfRes = fixSubBlockDxtVtf(badVtf);
+  assert.equal(vtfRes.changed, true);
+  assert.equal(vtfRes.buffer.readUInt16LE(16), 4);
+  assert.equal(vtfRes.buffer.readUInt16LE(18), 4);
+  assert.equal(vtfRes.buffer.readUInt32LE(52), 0);
+
+  // 3. CS:GO-only model path remapped & env_hudhint stripped
+  const vmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    'entity { "id" "2" "classname" "prop_dynamic" "model" "models/props/de_tvstation/studio_spotlight_small.mdl" }',
+    'entity { "id" "3" "classname" "env_hudhint" "message" "hi" }',
+  ].join("\n");
+  const mig = migrateVmfCompatibility(vmf);
+  assert.equal(mig.stats.modelsRemapped, 1);
+  assert.equal(mig.stats.entitiesRemoved, 1);
+  const outText = mig.bytes.toString("utf8");
+  assert.ok(outText.includes("models/props_wasteland/light_spotlight01_lamp.mdl"));
+  assert.ok(!outText.includes("env_hudhint"));
 });

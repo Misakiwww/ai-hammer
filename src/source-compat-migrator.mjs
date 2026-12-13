@@ -43,6 +43,7 @@ export const CSGO_ONLY_CLASSES = Object.freeze(new Set([
   "env_screenoverlay",
   "game_round_end",
   "env_instructor_hint",
+  "env_hudhint",
   "point_give_ammo",
   "vgui_movie_display",
   "prop_dynamic_glow",
@@ -89,6 +90,18 @@ export const CSGO_REMOVE_WEAPONS = Object.freeze(new Set([
   "weapon_shield",
   "weapon_tagrenade",
 ]));
+
+export const CSGO_MODEL_REMAP = Object.freeze({
+  "models/weapons/w_rif_m4a1_s.mdl": "models/weapons/w_rif_m4a1.mdl",
+  "models/weapons/w_pist_p250.mdl": "models/weapons/w_pist_p228.mdl",
+  "models/weapons/w_pist_hkp2000.mdl": "models/weapons/w_pist_usp.mdl",
+  "models/weapons/w_snip_scar20.mdl": "models/weapons/w_snip_sg550.mdl",
+  "models/weapons/v_snip_scar20.mdl": "models/weapons/v_snip_sg550.mdl",
+  "models/weapons/w_shot_nova.mdl": "models/weapons/w_shot_m3super90.mdl",
+  "models/weapons/v_shot_nova.mdl": "models/weapons/v_shot_m3super90.mdl",
+  "models/weapons/w_snip_awp_icon.mdl": "models/weapons/w_snip_awp.mdl",
+  "models/props/de_tvstation/studio_spotlight_small.mdl": "models/props_wasteland/light_spotlight01_lamp.mdl",
+});
 
 export const CSGO_UNSUPPORTED_KEYVALUES = Object.freeze(new Set([
   "allowct",
@@ -422,6 +435,7 @@ export function migrateVmfCompatibility(vmfInput, {
     classesRemapped: 0,
     weaponsRemapped: 0,
     weaponsRemoved: 0,
+    modelsRemapped: 0,
     keyvaluesStripped: 0,
     ioInputsStripped: 0,
   };
@@ -469,6 +483,17 @@ export function migrateVmfCompatibility(vmfInput, {
             const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${target}"`);
             edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
             stats.weaponsRemapped++;
+            continue;
+          }
+        }
+
+        if (kl === "model") {
+          const normModel = child.value.trim().replaceAll("\\", "/").toLowerCase();
+          if (Object.hasOwn(CSGO_MODEL_REMAP, normModel)) {
+            const targetModel = CSGO_MODEL_REMAP[normModel];
+            const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${targetModel}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.modelsRemapped++;
             continue;
           }
         }

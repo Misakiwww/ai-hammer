@@ -720,8 +720,16 @@ export function repairCompatVmtText(relPath, rawText, {
   downgrade4WayBlend = true,
 } = {}) {
   const eol = rawText.includes("\r\n") ? "\r\n" : "\n";
-  const lines = rawText.split(/\r?\n/);
+  const shaderMatch = rawText.match(/^\s*"?([a-zA-Z0-9_]+)"?/);
+  const shaderName = shaderMatch ? shaderMatch[1].toLowerCase() : "";
+  let workingText = rawText;
   const actions = [];
+  // Strip invalid WaterLOD proxy from non-Water shaders (prevents GMod console error)
+  if (shaderName !== "water" && /"?waterlod"?\s*\{[^}]*\}/i.test(workingText)) {
+    workingText = workingText.replace(/[ \t]*"?waterlod"?\s*\{[^}]*\}[ \t]*\r?\n?/gi, "");
+    actions.push("strip_invalid_waterlod_proxy");
+  }
+  const lines = workingText.split(/\r?\n/);
   const out = [];
 
   for (let i = 0; i < lines.length; i++) {
@@ -792,6 +800,51 @@ export function repairCompatVmtText(relPath, rawText, {
  *   - Repair all VMTs (CS:GO shaders, $envmaptint, .vtf suffixes, 4WayBlend, cubemap map path)
  *   - Optionally remove orphan model fragments (.vvd/.vtx/.phy) whose base .mdl is missing
  */
+export function fixSubBlockDxtVtf(buf) {
+  if (!buf || buf.length < 80 || buf.toString("ascii", 0, 4) !== "VTF\0") {
+    return { changed: false, buffer: buf };
+  }
+  const width = buf.readUInt16LE(16);
+  const height = buf.readUInt16LE(18);
+  const fmt = buf.readUInt32LE(52);
+  // DirectX 9 requires DXT1/DXT3/DXT5 (formats 13, 14, 15) dimensions to be >= 4x4.
+  if (![13, 14, 15].includes(fmt) || (width >= 4 && height >= 4)) {
+    return { changed: false, buffer: buf };
+  }
+  const r = Math.max(0, Math.min(255, Math.round((buf.readFloatLE(32) || 0) * 255)));
+  const g = Math.max(0, Math.min(255, Math.round((buf.readFloatLE(36) || 0) * 255)));
+  const b = Math.max(0, Math.min(255, Math.round((buf.readFloatLE(40) || 0) * 255)));
+  const headerSize = 80;
+  const w = Math.max(4, width);
+  const h = Math.max(4, height);
+  const out = Buffer.alloc(headerSize + w * h * 4, 0);
+  out.write("VTF\0", 0, "ascii");
+  out.writeUInt32LE(7, 4);
+  out.writeUInt32LE(2, 8);
+  out.writeUInt32LE(headerSize, 12);
+  out.writeUInt16LE(w, 16);
+  out.writeUInt16LE(h, 18);
+  out.writeUInt32LE(buf.readUInt32LE(20), 20);
+  out.writeUInt16LE(1, 24);
+  out.writeUInt16LE(0, 26);
+  out.writeFloatLE(r / 255, 32);
+  out.writeFloatLE(g / 255, 36);
+  out.writeFloatLE(b / 255, 40);
+  out.writeFloatLE(1.0, 48);
+  out.writeUInt32LE(0, 52); // RGBA8888
+  out.writeUInt8(1, 56);
+  out.writeUInt32LE(0xFFFFFFFF, 57);
+  out.writeUInt16LE(1, 63);
+  for (let i = 0; i < w * h; i++) {
+    const off = headerSize + i * 4;
+    out[off] = r;
+    out[off + 1] = g;
+    out[off + 2] = b;
+    out[off + 3] = 255;
+  }
+  return { changed: true, buffer: out, from: { width, height, fmt }, to: { width: w, height: h, fmt: 0 } };
+}
+
 export function repairCompatAssetDirectory(assetDir, {
   targetMapName = null,
   stripOrphanModelFragments = true,
@@ -833,11 +886,22 @@ export function repairCompatAssetDirectory(assetDir, {
     const rel = path.relative(absDir, full).replaceAll("\\", "/").toLowerCase();
     if (rel.endsWith(".vtf")) {
       stats.vtfScanned++;
-      const res = downgradeVtf75To74(readFileSync(full));
+      let curBuf = readFileSync(full);
+      let vtfModified = false;
+      const res = downgradeVtf75To74(curBuf);
       if (res.changed) {
+        curBuf = res.buffer;
+        vtfModified = true;
+      }
+      const subFix = fixSubBlockDxtVtf(curBuf);
+      if (subFix.changed) {
+        curBuf = subFix.buffer;
+        vtfModified = true;
+      }
+      if (vtfModified) {
         stats.vtfDowngraded++;
         downgradedVtfs.push(rel);
-        if (!dryRun) writeFileSync(full, res.buffer);
+        if (!dryRun) writeFileSync(full, curBuf);
       }
     } else if (rel.endsWith(".vmt")) {
       stats.vmtScanned++;
