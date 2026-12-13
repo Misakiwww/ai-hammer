@@ -1,0 +1,667 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  decompileBspToVmf,
+  extractBspPakfile,
+  SOURCE1_BSP_VERSIONS,
+} from "../src/source-bsp-decompile.mjs";
+import {
+  auditBranchCompatibility,
+  migrateVmfCompatibility,
+} from "../src/source-compat-migrator.mjs";
+import {
+  downgradeVtf75To74,
+  repairCompatVmtText,
+  repairCompatAssetDirectory,
+} from "../src/asset-vmt-vtf-lod.mjs";
+import { packAssetDirectoryIntoBsp, verifyBspPortFidelity } from "../src/core/compiler.mjs";
+import {
+  buildDisplacementVmfBlock,
+  decompressSourceLzma,
+  normalizeStaticPropScale,
+  inspectMp3Header,
+  auditAndRepairAudioDirectory,
+  auditSoundscapesParticlesAndModels,
+  downgradeAdvancedCsgoVmt,
+  discoverLocalSteamVpks,
+} from "../src/source-porting-extensions.mjs";
+import { HammerSession } from "../src/app/hammer-session.mjs";
+import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
+import { VmfError } from "../src/vmf-lossless.mjs";
+
+function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crate.mdl" } = {}) {
+  // Minimal valid v21 BSP with 1 worldspawn entity, 1 CS:GO weapon, 1 sprp v11 static prop
+  const entText = [
+    '{',
+    '"classname" "worldspawn"',
+    '"skyname" "sky_cs15_daylight01_hdr"',
+    '}',
+    '{',
+    '"classname" "weapon_hkp2000"',
+    '"origin" "0 0 16"',
+    '}',
+    '{',
+    '"classname" "env_instructor_hint"',
+    '"targetname" "hint1"',
+    '"origin" "16 0 16"',
+    '}',
+    '{',
+    '"classname" "point_viewcontrol_multiplayer"',
+    '"targetname" "cam1"',
+    '"allowct" "1"',
+    '"origin" "32 0 16"',
+    '}',
+    '',
+  ].join("\n") + "\0";
+  const entBuf = Buffer.from(entText, "utf8");
+
+  // Single 128x128x128 brush (6 planes)
+  const planes = [
+    [1, 0, 0, 64], [-1, 0, 0, 64],
+    [0, 1, 0, 64], [0, -1, 0, 64],
+    [0, 0, 1, 64], [0, 0, -1, 64],
+  ];
+  const planeBuf = Buffer.alloc(planes.length * 20);
+  planes.forEach((p, i) => {
+    planeBuf.writeFloatLE(p[0], i * 20);
+    planeBuf.writeFloatLE(p[1], i * 20 + 4);
+    planeBuf.writeFloatLE(p[2], i * 20 + 8);
+    planeBuf.writeFloatLE(p[3], i * 20 + 12);
+    planeBuf.writeInt32LE(0, i * 20 + 16);
+  });
+
+  const texStrData = Buffer.from("CONCRETE/WALL01\0", "utf8");
+  const texStrTable = Buffer.alloc(4);
+  texStrTable.writeInt32LE(0, 0);
+
+  const texDataBuf = Buffer.alloc(32);
+  texDataBuf.writeInt32LE(0, 12);
+  texDataBuf.writeInt32LE(256, 16);
+  texDataBuf.writeInt32LE(256, 20);
+
+  const texInfoBuf = Buffer.alloc(72);
+  texInfoBuf.writeFloatLE(1, 0);
+  texInfoBuf.writeFloatLE(1, 20);
+  texInfoBuf.writeInt32LE(0, 68);
+
+  const brushBuf = Buffer.alloc(12);
+  brushBuf.writeInt32LE(0, 0);
+  brushBuf.writeInt32LE(6, 4);
+  brushBuf.writeInt32LE(1, 8); // CONTENTS_SOLID
+
+  const brushSideBuf = Buffer.alloc(6 * 8);
+  for (let i = 0; i < 6; i++) {
+    brushSideBuf.writeUInt16LE(i, i * 8);
+    brushSideBuf.writeInt16LE(0, i * 8 + 2);
+    brushSideBuf.writeInt16LE(-1, i * 8 + 4);
+  }
+
+  const leafBrushBuf = Buffer.alloc(2);
+  leafBrushBuf.writeUInt16LE(0, 0);
+
+  const leafBuf = Buffer.alloc(32);
+  leafBuf.writeUInt16LE(0, 24);
+  leafBuf.writeUInt16LE(1, 26);
+
+  const modelBuf = Buffer.alloc(48);
+  modelBuf.writeInt32LE(-1, 36); // leaf 0
+
+  // Build Game Lump 35 (sprp v11, 76-byte prop record)
+  const dictBuf = Buffer.alloc(4 + 128, 0);
+  dictBuf.writeInt32LE(1, 0);
+  dictBuf.write(modelName, 4, "ascii");
+  const leafListBuf = Buffer.alloc(4, 0);
+  const propCountBuf = Buffer.alloc(4, 0);
+  propCountBuf.writeInt32LE(1, 0);
+  const propRec = Buffer.alloc(76, 0);
+  propRec.writeFloatLE(128, 0); // origin X
+  propRec.writeFloatLE(256, 4); // origin Y
+  propRec.writeFloatLE(32, 8);  // origin Z
+  propRec.writeFloatLE(0, 12);  // pitch
+  propRec.writeFloatLE(90, 16); // yaw
+  propRec.writeFloatLE(0, 20);  // roll
+  propRec.writeUInt16LE(0, 24); // propType = 0
+  propRec.writeUInt8(6, 30);    // solid = 6 (VPhysics)
+  propRec.writeUInt8(0x10, 31); // disableshadows flag
+  propRec.writeInt32LE(2, 32);  // skin = 2
+  propRec.writeFloatLE(-1, 36);
+  propRec.writeFloatLE(1500, 40);
+  propRec.writeFloatLE(1, 56);
+  const sprpBody = Buffer.concat([dictBuf, leafListBuf, propCountBuf, propRec]);
+
+  // Assemble lumps after 1036-byte header
+  const lumpPayloads = new Map([
+    [0, entBuf],
+    [1, planeBuf],
+    [2, texDataBuf],
+    [6, texInfoBuf],
+    [10, leafBuf],
+    [14, modelBuf],
+    [17, leafBrushBuf],
+    [18, brushBuf],
+    [19, brushSideBuf],
+    [43, texStrData],
+    [44, texStrTable],
+  ]);
+
+  const hdr = Buffer.alloc(1036, 0);
+  hdr.write("VBSP", 0, "ascii");
+  hdr.writeInt32LE(21, 4); // BSP v21 (CS:GO)
+
+  const parts = [hdr];
+  let cursor = 1036;
+  for (const [idx, buf] of lumpPayloads) {
+    hdr.writeInt32LE(cursor, 8 + idx * 16);
+    hdr.writeInt32LE(buf.length, 12 + idx * 16);
+    parts.push(buf);
+    cursor += buf.length;
+  }
+
+  // Game Lump 35 header (4 + 16 = 20 bytes) + sprpBody at absolute offset cursor+20
+  const glHeader = Buffer.alloc(20, 0);
+  glHeader.writeInt32LE(1, 0);
+  glHeader.writeInt32LE(0x73707270, 4); // 'sprp'
+  glHeader.writeUInt16LE(0, 8);         // flags = 0 (uncompressed)
+  glHeader.writeUInt16LE(11, 10);       // version = 11 (CS:GO)
+  glHeader.writeInt32LE(cursor + 20, 12);
+  glHeader.writeInt32LE(sprpBody.length, 16);
+  hdr.writeInt32LE(cursor, 8 + 35 * 16);
+  hdr.writeInt32LE(glHeader.length + sprpBody.length, 12 + 35 * 16);
+  parts.push(glHeader, sprpBody);
+
+  return Buffer.concat(parts);
+}
+
+test("BSP v21 decompiler restores world brushes, entities, and sprp v11 static props", () => {
+  assert.deepEqual([...SOURCE1_BSP_VERSIONS], [19, 20, 21]);
+  const bsp = buildSyntheticV21BspWithSprp();
+  const res = decompileBspToVmf(bsp, { sourceName: "synthetic_csgo_v21.bsp" });
+  assert.equal(res.report.source.version, 21);
+  assert.equal(res.report.counts.worldSolids, 1);
+  assert.equal(res.report.counts.staticProps, 1);
+  assert.equal(res.report.counts.staticPropVersion, 11);
+  const vmfText = res.vmf.toString("utf8");
+  assert.ok(vmfText.includes('"classname" "prop_static"'));
+  assert.ok(vmfText.includes('"model" "models/props/cs_office/crate.mdl"'));
+  assert.ok(vmfText.includes('"origin" "128 256 32"'));
+  assert.ok(vmfText.includes('"angles" "0 90 0"'));
+  assert.ok(vmfText.includes('"skin" "2"'));
+  assert.ok(vmfText.includes('"disableshadows" "1"'));
+});
+
+test("Cross-branch compatibility auditor & lossless VMF migrator handle CS:GO -> CS:S/GMod entities, weapons, IO, VScript, and templates", () => {
+  const vmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world
+{
+\t"id" "1"
+\t"classname" "worldspawn"
+\t"skyname" "sky_csgo"
+}
+entity
+{
+\t"id" "10"
+\t"classname" "weapon_hkp2000"
+\t"origin" "0 0 16"
+}
+entity
+{
+\t"id" "11"
+\t"classname" "weapon_taser"
+\t"origin" "16 0 16"
+}
+entity
+{
+\t"id" "12"
+\t"classname" "env_instructor_hint"
+\t"targetname" "h1"
+\t"origin" "32 0 16"
+}
+entity
+{
+\t"id" "13"
+\t"classname" "point_viewcontrol_multiplayer"
+\t"targetname" "cam1"
+\t"allowct" "1"
+\t"origin" "48 0 16"
+}
+entity
+{
+\t"id" "14"
+\t"classname" "game_player_equip"
+\t"weapon_galilar" "1"
+\t"weapon_decoy" "1"
+\t"origin" "64 0 16"
+}
+entity
+{
+\t"id" "15"
+\t"classname" "logic_relay"
+\t"targetname" "r1"
+\t"vscripts" "jb_minigame.nut"
+\tconnections
+\t{
+\t\t"OnTrigger" "h1,ShowHint,,0,-1"
+\t\t"OnTrigger" "!activator,SetHealth,100,0,-1"
+\t\t"OnTrigger" "ghost_missing_ent,FireUser1,,0,-1"
+\t}
+}
+entity
+{
+\t"id" "16"
+\t"classname" "func_rotating"
+\t"targetname" "spin_brush"
+}
+entity
+{
+\t"id" "17"
+\t"classname" "point_template"
+\t"targetname" "tpl_spin"
+\t"Template01" "spin_brush"
+}
+`;
+  const auditBefore = auditBranchCompatibility(vmf);
+  assert.equal(auditBefore.ok, false);
+  assert.equal(auditBefore.summary.csgoOnlyEntities, 1);
+  assert.equal(auditBefore.summary.remappableClasses, 1);
+  assert.equal(auditBefore.summary.weaponRemaps, 2); // weapon_hkp2000 + game_player_equip weapon_galilar
+  assert.equal(auditBefore.summary.unsupportedWeapons, 2); // weapon_taser + weapon_decoy
+  assert.equal(auditBefore.summary.unsupportedKeyvalues, 1); // allowct
+  assert.equal(auditBefore.summary.deadCsgoIoInputs, 1); // ShowHint
+  assert.equal(auditBefore.summary.brokenIoTargets, 1); // ghost_missing_ent (!activator must NOT be flagged)
+  assert.equal(auditBefore.summary.vscriptEntities, 1);
+  assert.equal(auditBefore.summary.templateBrushRisks, 1);
+
+  const migrated = migrateVmfCompatibility(vmf);
+  assert.equal(migrated.changed, true);
+  assert.equal(migrated.stats.entitiesRemoved, 1);
+  assert.equal(migrated.stats.classesRemapped, 1);
+  assert.equal(migrated.stats.weaponsRemapped, 2);
+  assert.equal(migrated.stats.weaponsRemoved, 2);
+  assert.equal(migrated.stats.keyvaluesStripped, 1);
+  assert.equal(migrated.stats.ioInputsStripped, 1);
+
+  const outText = migrated.bytes.toString("utf8");
+  assert.ok(outText.includes('"classname" "weapon_usp"'));
+  assert.ok(outText.includes('"classname" "point_viewcontrol"'));
+  assert.ok(outText.includes('"weapon_galil" "1"'));
+  assert.ok(!outText.includes("weapon_taser"));
+  assert.ok(!outText.includes("env_instructor_hint"));
+  assert.ok(!outText.includes("allowct"));
+  assert.ok(!outText.includes("ShowHint"));
+
+  const auditAfter = auditBranchCompatibility(migrated.bytes);
+  assert.equal(auditAfter.summary.csgoOnlyEntities, 0);
+  assert.equal(auditAfter.summary.remappableClasses, 0);
+  assert.equal(auditAfter.summary.weaponRemaps, 0);
+  assert.equal(auditAfter.summary.unsupportedWeapons, 0);
+  assert.equal(auditAfter.summary.unsupportedKeyvalues, 0);
+  assert.equal(auditAfter.summary.deadCsgoIoInputs, 0);
+});
+
+test("Binary VTF 7.5->7.4 downgrade, VMT compat repair, orphan cleanup, and lump-safe BSP pakfile round-trip", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-csgo-assets-"));
+  try {
+    const assetDir = join(dir, "assets");
+    mkdirSync(join(assetDir, "materials", "custom"), { recursive: true });
+    mkdirSync(join(assetDir, "models", "orphan"), { recursive: true });
+
+    // Synthetic VTF 7.5 header (80 bytes) + 16 bytes payload
+    const vtf75 = Buffer.alloc(96, 0);
+    vtf75.write("VTF\0", 0, "ascii");
+    vtf75.writeUInt32LE(7, 4);
+    vtf75.writeUInt32LE(5, 8);
+    vtf75.writeUInt32LE(80, 12);
+    const vtfPath = join(assetDir, "materials", "custom", "wall.vtf");
+    writeFileSync(vtfPath, vtf75);
+
+    const vmtRaw = [
+      '"Lightmapped_4WayBlend"',
+      '{',
+      '\t"$basetexture" "custom/wall.vtf"',
+      '\t"$envmaptint" "0.5"',
+      '\t"$phongalbedoboost" "2"',
+      '\t"$disablecsmlookup" "1"',
+      '\t"$treeSway" "1"',
+      '\t"$envmap" "materials/maps/old_csgo_map/c0_0_64"',
+      '}',
+    ].join("\n");
+    const vmtPath = join(assetDir, "materials", "custom", "wall.vmt");
+    writeFileSync(vmtPath, vmtRaw, "utf8");
+
+    // Orphan .vvd without .mdl
+    const orphanPath = join(assetDir, "models", "orphan", "ghost.vvd");
+    writeFileSync(orphanPath, Buffer.from("IDSV0000"));
+
+    const repair = repairCompatAssetDirectory(assetDir, { targetMapName: "ported_css_map" });
+    assert.equal(repair.stats.vtfDowngraded, 1);
+    assert.equal(repair.stats.vmtRepaired, 1);
+    assert.equal(repair.stats.orphanModelFragmentsRemoved, 1);
+    assert.equal(existsSync(orphanPath), false);
+
+    const fixedVtf = readFileSync(vtfPath);
+    assert.equal(fixedVtf.readUInt32LE(4), 7);
+    assert.equal(fixedVtf.readUInt32LE(8), 4);
+    assert.equal(downgradeVtf75To74(fixedVtf).changed, false);
+
+    const fixedVmt = readFileSync(vmtPath, "utf8");
+    assert.ok(fixedVmt.includes('"LightmappedGeneric"'));
+    assert.ok(fixedVmt.includes('"$basetexture" "custom/wall"'));
+    assert.ok(fixedVmt.includes('"$envmaptint"\t"[0.5 0.5 0.5]"'));
+    assert.ok(fixedVmt.includes("materials/maps/ported_css_map/c0_0_64"));
+    assert.ok(!fixedVmt.includes("$phongalbedoboost"));
+    assert.ok(!fixedVmt.includes("$disablecsmlookup"));
+    assert.ok(!fixedVmt.includes("$treeSway"));
+
+    // Pack repaired assets into BSP LUMP_PAKFILE and extract back cleanly
+    const bspPath = join(dir, "ported_css_map.bsp");
+    writeFileSync(bspPath, buildSyntheticV21BspWithSprp());
+    const packed = packAssetDirectoryIntoBsp({ bspPath, assetDir });
+    assert.equal(packed.ok, true);
+    assert.equal(packed.entryCount, 2); // wall.vtf + wall.vmt
+
+    const extractDir = join(dir, "extracted");
+    const extracted = extractBspPakfile(readFileSync(bspPath), extractDir);
+    assert.equal(extracted.entryCount, 2);
+    assert.equal(extracted.writtenCount, 2);
+    assert.equal(readFileSync(join(extractDir, "materials", "custom", "wall.vtf")).readUInt32LE(8), 4);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("18-command HammerSession end-to-end CS:GO porting pipeline + honest failure paths", () => {
+  assert.equal(AI_COMMANDS.length, 18, "Top-level command count must remain strictly 18");
+
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-csgo-e2e-"));
+  try {
+    const assetSrc = join(dir, "src_assets");
+    mkdirSync(join(assetSrc, "materials", "custom"), { recursive: true });
+    const vtf75 = Buffer.alloc(96, 0);
+    vtf75.write("VTF\0", 0, "ascii");
+    vtf75.writeUInt32LE(7, 4);
+    vtf75.writeUInt32LE(5, 8);
+    vtf75.writeUInt32LE(80, 12);
+    writeFileSync(join(assetSrc, "materials", "custom", "tex.vtf"), vtf75);
+
+    const bspPath = join(dir, "input_csgo.bsp");
+    writeFileSync(bspPath, buildSyntheticV21BspWithSprp());
+    packAssetDirectoryIntoBsp({ bspPath, assetDir: assetSrc });
+
+    const session = HammerSession.create({ workDir: dir, allowNativeCompiler: false });
+
+    // Failure path: missing BSP
+    const missingBsp = session.exec("org.structure", { op: "decompile_bsp", bspPath: join(dir, "nope.bsp") });
+    assert.equal(missingBsp.ok, false);
+    assert.equal(missingBsp.code, "BSP_MISSING");
+
+    // 1. Decompile v21 BSP + extract pakfile into live session
+    const pakOut = join(dir, "pak_out");
+    const dec = session.exec("org.structure", {
+      op: "decompile_bsp",
+      bspPath,
+      extractPakDir: pakOut,
+    });
+    assert.equal(dec.ok, true, JSON.stringify(dec));
+    assert.equal(dec.result.decompile.source.version, 21);
+    assert.equal(dec.result.decompile.counts.staticProps, 1);
+    assert.equal(dec.result.decompile.pakfile.writtenCount, 1);
+
+    // 2. Audit compatibility
+    const audit1 = session.exec("inspect.check", { op: "compat_audit", contentDirs: [pakOut] });
+    assert.equal(audit1.ok, true);
+    assert.equal(audit1.result.compatAudit.summary.csgoOnlyEntities, 1);
+    assert.equal(audit1.result.compatAudit.summary.weaponRemaps, 1);
+
+    // 3. Migrate VMF compatibility in-session
+    const mig = session.exec("inspect.check", { op: "compat_migrate" });
+    assert.equal(mig.ok, true);
+    assert.equal(mig.result.compatMigration.stats.weaponsRemapped, 1);
+    assert.equal(mig.result.compatMigration.stats.entitiesRemoved, 1);
+    assert.ok(session.docText().includes('"classname" "weapon_usp"'));
+
+    // 4. Repair extracted assets (VTF 7.5 -> 7.4)
+    const rep = session.exec("assets.materials", { op: "repair_compat_assets", assetDir: pakOut });
+    assert.equal(rep.ok, true);
+    assert.equal(rep.result.compatAssetRepair.stats.vtfDowngraded, 1);
+
+    // Failure path: missing assetDir
+    const badDir = session.exec("assets.materials", { op: "repair_compat_assets", assetDir: join(dir, "missing_dir") });
+    assert.equal(badDir.ok, false);
+    assert.equal(badDir.code, "ASSET_DIR_MISSING");
+
+    // 5. Re-audit confirms zero CS:GO static compatibility issues
+    const audit2 = session.exec("inspect.check", { op: "compat_audit" });
+    assert.equal(audit2.ok, true);
+    assert.equal(audit2.result.compatAudit.ok, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Axiom 5: minigame_audit, minigame_repair, and GMod Lua bridge generation via 18 commands", () => {
+  assert.equal(AI_COMMANDS.length, 18);
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-minigame-"));
+  try {
+    const vscriptDir = join(dir, "pak");
+    mkdirSync(join(vscriptDir, "scripts", "vscripts"), { recursive: true });
+    writeFileSync(
+      join(vscriptDir, "scripts", "vscripts", "lava_game.nut"),
+      "function StartLavaRound() {\n  printl(\"start\");\n}\n",
+      "utf8"
+    );
+
+    const vmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world { "id" "1" "classname" "worldspawn" }
+entity
+{
+\t"id" "10"
+\t"classname" "func_button"
+\t"targetname" "lava_btn"
+\tconnections
+\t{
+\t\t"OnPressed" "lava_hurt,Enable,,0,-1"
+\t\t"OnPressed" "lava_script,RunScriptCode,StartLavaRound(),0,-1"
+\t\t"OnPressed" "removed_hint,ShowHint,,0,-1"
+\t\t"OnPressed" "missing_relay,Trigger,,0,-1"
+\t}
+}
+entity
+{
+\t"id" "11"
+\t"classname" "trigger_hurt"
+\t"targetname" "lava_hurt"
+\t"StartDisabled" "1"
+\t"damage" "100"
+}
+entity
+{
+\t"id" "12"
+\t"classname" "logic_script"
+\t"targetname" "lava_script"
+\t"vscripts" "lava_game.nut"
+}
+entity
+{
+\t"id" "13"
+\t"classname" "func_rotating"
+\t"targetname" "cake_spinner"
+}
+entity
+{
+\t"id" "14"
+\t"classname" "point_template"
+\t"targetname" "cake_tpl"
+\t"Template01" "cake_spinner"
+}
+entity
+{
+\t"id" "15"
+\t"classname" "env_entity_maker"
+\t"targetname" "cake_maker"
+\t"EntityTemplate" "cake_tpl"
+}
+entity
+{
+\t"id" "16"
+\t"classname" "trigger_teleport"
+\t"targetname" "lava_tp"
+\t"target" "nonexistent_dest"
+}
+`;
+    const vmfPath = join(dir, "minigame_map.vmf");
+    writeFileSync(vmfPath, vmf, "utf8");
+    const session = HammerSession.open(vmfPath, { workDir: dir, allowNativeCompiler: false });
+
+    const audit = session.exec("inspect.check", { op: "minigame_audit" });
+    assert.equal(audit.ok, true);
+    assert.equal(audit.result.minigameAudit.readiness, "NEEDS_VMF_REPAIR");
+    assert.equal(audit.result.minigameAudit.summary.brokenIoTargets, 2); // removed_hint + missing_relay
+    assert.equal(audit.result.minigameAudit.summary.deadCsgoIoInputs, 1); // ShowHint
+    assert.equal(audit.result.minigameAudit.summary.missingTeleportDests, 1);
+    assert.equal(audit.result.minigameAudit.summary.triggerHurtEnableTraps, 1);
+    assert.equal(audit.result.minigameAudit.summary.envEntityMakerBrushTraps, 1);
+    assert.equal(audit.result.minigameAudit.summary.vscriptCarriers, 1);
+    assert.equal(audit.result.minigameAudit.summary.vscriptCalls, 1);
+
+    const luaOut = join(dir, "minigame_map.lua");
+    const rep = session.exec("inspect.check", {
+      op: "minigame_repair",
+      mapName: "minigame_map",
+      vscriptDir,
+      luaOutPath: luaOut,
+    });
+    assert.equal(rep.ok, true, JSON.stringify(rep));
+    assert.equal(
+      rep.result.minigameRepair.stats.deadCsgoInputsRemoved + rep.result.minigameRepair.stats.compatMigration.ioInputsStripped,
+      1
+    );
+    assert.equal(rep.result.minigameRepair.stats.brokenIoRemoved, 1);
+    assert.equal(rep.result.luaBridge.needed, true);
+    assert.equal(rep.result.luaBridge.counts.triggerHurtHooks, 1);
+    assert.equal(rep.result.luaBridge.counts.vscriptFunctions, 1);
+    assert.equal(rep.result.luaBridge.counts.brushTemplateWarnings, 1);
+    assert.equal(existsSync(luaOut), true);
+
+    const luaText = readFileSync(luaOut, "utf8");
+    assert.ok(luaText.includes('["lava_hurt"] = true'));
+    assert.ok(luaText.includes('["StartLavaRound"] = function'));
+    assert.ok(luaText.includes("function StartLavaRound()")); // embedded .nut source comment
+    assert.ok(luaText.includes("cake_spinner (func_rotating)"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Universal 6-gate BSP port fidelity verifier catches unlit HDR, VIS inflation, and missing IO honestly", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-fidelity-gate-"));
+  try {
+    const baseBsp = buildSyntheticV21BspWithSprp();
+    const srcPath = join(dir, "src.bsp");
+    const badPath = join(dir, "bad.bsp");
+    writeFileSync(srcPath, baseBsp);
+    writeFileSync(badPath, baseBsp);
+
+    // Synthetic BSP has 0 VIS, 0 lighting, empty pakfile -> verifier MUST fail those gates honestly
+    const res = verifyBspPortFidelity({ sourceBspPath: srcPath, compiledBspPath: badPath });
+    assert.equal(res.schema, "source1-bsp-port-fidelity-v1");
+    assert.equal(res.ok, false);
+    assert.ok(res.failedGates.includes("visPortalInflation"));
+    assert.ok(res.failedGates.includes("lightingIntegrity"));
+    assert.ok(res.failedGates.includes("pakfileHygiene"));
+    assert.equal(res.gates.brushEntityOriginDrift.pass, true);
+    assert.equal(res.gates.entityIoCompleteness.pass, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Stage 2 porting extensions: Displacement VMF block, LZMA sprp decompression, FFmpeg stereo MP3 transcode, 4WayBlend VMT downgrade, and MDL v49/PCF audit", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-stage2-ext-"));
+  try {
+    // 1. Displacement VMF serialization (power 2 -> 5x5 grid)
+    const dispVmf = buildDisplacementVmfBlock({
+      power: 2,
+      startPosition: [0, 0, 64],
+      elevation: 12,
+      normals: Array(25).fill([0, 0, 1]),
+      distances: Array(25).fill(8),
+      alphas: Array(25).fill(128),
+    });
+    assert.ok(dispVmf.includes('"power" "2"'));
+    assert.ok(dispVmf.includes('"startposition" "[0 0 64]"'));
+    assert.ok(dispVmf.includes('"row4"'));
+    assert.ok(dispVmf.includes("allowed_verts"));
+
+    // 2. Real Source 1 LZMA decompression round-trip via python lzma
+    const rawPayload = Buffer.from("SPRP_DECOMPRESSED_PAYLOAD_TEST_1234567890", "utf8");
+    const pyComp = spawnSync(
+      "python",
+      ["-c", "import sys, lzma; d = lzma.compress(sys.stdin.buffer.read(), format=lzma.FORMAT_ALONE); sys.stdout.buffer.write(d)"],
+      { input: rawPayload }
+    );
+    if (pyComp.status === 0 && pyComp.stdout.length > 13) {
+      const stdLzma = pyComp.stdout;
+      const valveHeader = Buffer.alloc(17);
+      valveHeader.write("LZMA", 0, "ascii");
+      valveHeader.writeUInt32LE(rawPayload.length, 4);
+      valveHeader.writeUInt32LE(stdLzma.length - 13, 8);
+      stdLzma.copy(valveHeader, 12, 0, 5);
+      const valveBuf = Buffer.concat([valveHeader, stdLzma.subarray(13)]);
+      const dec = decompressSourceLzma(valveBuf);
+      assert.equal(dec.ok, true, dec.error);
+      assert.equal(dec.data.toString("utf8"), rawPayload.toString("utf8"));
+    }
+
+    // 2b. Non-1.0 static prop scale normalization
+    const scaled = normalizeStaticPropScale({ model: "models/rock.mdl", uniformScale: 1.5, solid: 6 }, { convertScaledToDynamic: true });
+    assert.equal(scaled.classname, "prop_dynamic_override");
+    assert.equal(scaled.extraKeyvalues.modelscale, "1.5");
+
+    // 3. Advanced CS:GO VMT Shader downgrade (Lightmapped_4WayBlend -> WorldVertexTransition)
+    const vmt4 = `"Lightmapped_4WayBlend"\n{\n\t"$basetexture" "ground/a"\n\t"$basetexture2" "ground/b"\n\t"$basetexture3" "ground/c"\n\t"$roughness" "0.4"\n}`;
+    const downgraded = downgradeAdvancedCsgoVmt(vmt4);
+    assert.equal(downgraded.changed, true);
+    assert.ok(downgraded.vmtText.includes('"WorldVertexTransition"'));
+    assert.ok(!downgraded.vmtText.includes("$basetexture3"));
+    assert.ok(!downgraded.vmtText.includes("$roughness"));
+
+    // 4. MDL v49 + high-version PCF + CS:GO soundscape audit
+    mkdirSync(join(dir, "models"), { recursive: true });
+    mkdirSync(join(dir, "particles"), { recursive: true });
+    mkdirSync(join(dir, "scripts"), { recursive: true });
+    const mdl49 = Buffer.alloc(16, 0);
+    mdl49.write("IDST", 0, "ascii");
+    mdl49.writeInt32LE(49, 4);
+    writeFileSync(join(dir, "models", "csgo_prop.mdl"), mdl49);
+    writeFileSync(join(dir, "particles", "fx.pcf"), "<!-- dmx encoding binary 5 format pcf 2 -->\n");
+    writeFileSync(join(dir, "scripts", "soundscapes_map.txt"), '"map.env" { "soundentry_version" "2" }');
+    const audit = auditSoundscapesParticlesAndModels(dir);
+    assert.equal(audit.mdlV49Count, 1);
+    assert.equal(audit.particleIssues.length, 1);
+    assert.equal(audit.soundscapeIssues.length, 1);
+
+    // 5. Real FFmpeg stereo MP3 -> mono 44100Hz transcode (if ffmpeg available on machine)
+    const ffCheck = spawnSync("ffmpeg", ["-version"], { encoding: "utf8" });
+    if (ffCheck.status === 0) {
+      mkdirSync(join(dir, "sound"), { recursive: true });
+      const mp3Path = join(dir, "sound", "click_stereo.mp3");
+      spawnSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-ac", "2", "-ar", "48000", mp3Path]);
+      assert.equal(inspectMp3Header(readFileSync(mp3Path)).isStereo, true);
+      const rep = auditAndRepairAudioDirectory(dir, { dryRun: false });
+      assert.equal(rep.issues.length, 1);
+      assert.equal(rep.transcoded.length, 1);
+      const after = inspectMp3Header(readFileSync(mp3Path));
+      assert.equal(after.isStereo, false);
+      assert.equal(after.sampleRate, 44100);
+    }
+
+    // 6. Local Steam VPK discovery returns array without throwing
+    assert.ok(Array.isArray(discoverLocalSteamVpks()));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
