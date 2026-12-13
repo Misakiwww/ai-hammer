@@ -14,6 +14,7 @@
   </p>
 
   <p>
+    <a href="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml"><img src="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js >=22" />
     <img src="https://img.shields.io/badge/运行时依赖-0-22D3EE" alt="零依赖" />
     <img src="https://img.shields.io/badge/协议-MCP%20%28JSON--RPC%202.0%29-F59E0B" alt="MCP" />
