@@ -45,7 +45,7 @@
  */
 import {createHash} from "node:crypto";
 import {VmfError} from "./vmf-lossless.mjs";
-import {BSP_LUMP,readBspLumpDirectory} from "./source-bsp-world-r350.mjs";
+import {BSP_LUMP,readBspLumpDirectory} from "./source-bsp-world.mjs";
 
 export const DISPLACEMENT_RESTORE_SCHEMA="source1-bsp-displacement-restore-v1";
 

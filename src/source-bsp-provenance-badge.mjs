@@ -18,8 +18,8 @@
 import {VmfError} from "./vmf-lossless.mjs";
 import {
  auditBspProvenance,SOURCE1_R351_PROVENANCE_SCHEMA
-} from "./source-bsp-provenance-r351.mjs";
-import {compilerIdentity} from "./source-compile-baseline-r349.mjs";
+} from "./source-bsp-provenance.mjs";
+import {compilerIdentity} from "./source-compile-baseline.mjs";
 
 export const SOURCE1_R353_BADGE_SCHEMA="source1-r353-bsp-provenance-badge-v1";
 

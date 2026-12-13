@@ -31,7 +31,7 @@ import {buildSceneKnowledge} from "./scene-knowledge.mjs";
 import {inspectConvexBrush} from "./scene-geometry.mjs";
 import {digest,parseVmf,VmfError} from "./vmf-lossless.mjs";
 import {decompileBspToVmf,bspLeafStride} from "./source-bsp-decompile.mjs";
-import {readBspLumpDirectory,BSP_LUMP} from "./source-bsp-world-r350.mjs";
+import {readBspLumpDirectory,BSP_LUMP} from "./source-bsp-world.mjs";
 
 export const D1_SCHEMA="source1-design-metrics-d1-v1";
 export const D1_TOOL="source1-design-metrics-d1";

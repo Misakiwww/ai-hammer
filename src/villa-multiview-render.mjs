@@ -42,8 +42,8 @@
 import {existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync} from "node:fs";
 import {basename, join, resolve} from "node:path";
 import {digest, VmfError, parseVmf} from "./vmf-lossless.mjs";
-import {BSP_LUMP, buildBspWorld, readBspLumpDirectory} from "./source-bsp-world-r350.mjs";
-import {parseBspEntities} from "./source-bsp-world-r350.mjs";
+import {BSP_LUMP, buildBspWorld, readBspLumpDirectory} from "./source-bsp-world.mjs";
+import {parseBspEntities} from "./source-bsp-world.mjs";
 import {decodeValveDxt1, inspectVtfDxt1} from "./source-real-vmt-vtf.mjs";
 import {inspectSourceMdlHeader, locateAssetInValveVpk} from "./source-vpk-model.mjs";
 /* The same audited MDL/VVD/VTX decoder the native mesh inspector uses. It is
@@ -3584,7 +3584,7 @@ export async function renderVillaViews({root,bspPath,vmfPath,vpkIndexPath,round,
  const stagingDir=join(workspace,"tmp",staging);
  let capture=captureImpl;
  if(!capture){
-  const module=await import("./capture-bsp-world-r350.mjs");
+  const module=await import("./capture-bsp-world.mjs");
   capture=module.captureWorldPage;
  }
  const results=[];
@@ -3620,7 +3620,7 @@ export async function renderVillaViews({root,bspPath,vmfPath,vpkIndexPath,round,
  }
  const manifest={...base,views:results,
   capture:{engine:"headless-chrome-cdp",
-   implementation:"src/capture-bsp-world-r350.mjs#captureWorldPage"}};
+   implementation:"src/capture-bsp-world.mjs#captureWorldPage"}};
  writeFileSync(join(destination,"manifest.json"),JSON.stringify(manifest,null,1),"utf8");
  return {dryRun:false,outDir:destination,scene,manifest,views:results,
   manifestPath:join(destination,"manifest.json"),pagePath:join(destination,"index.html"),
@@ -3654,6 +3654,6 @@ export function describeVillaMultiviewRenderer(){
    "props are real VVD/VTX triangles; a model without a decodable sidecar falls "+
     "back to its MDL hull","no runtime shadows",
    "exposure is auto-metered per scene + Filmic ACES, not the engine HDR pipeline"],
-  capture:"src/capture-bsp-world-r350.mjs#captureWorldPage (headless Chrome CDP)"
+  capture:"src/capture-bsp-world.mjs#captureWorldPage (headless Chrome CDP)"
  };
 }

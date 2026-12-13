@@ -19,7 +19,7 @@
  */
 import {existsSync,readFileSync} from "node:fs";
 import {digest,VmfError} from "./vmf-lossless.mjs";
-import {provenancePanel} from "./source-bsp-provenance-badge-r353.mjs";
+import {provenancePanel} from "./source-bsp-provenance-badge.mjs";
 
 export const SOURCE1_BSP_WORLD_SCHEMA="source1-r350-bsp-world-v1";
 export const BSP_LUMP=Object.freeze({

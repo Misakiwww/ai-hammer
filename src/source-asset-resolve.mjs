@@ -23,7 +23,7 @@ import {inflateRawSync} from "node:zlib";
 import {join,resolve,dirname,relative,isAbsolute} from "node:path";
 import {digest,parseVmf,VmfError} from "./vmf-lossless.mjs";
 import {inspectSourceMdlHeader,locateAssetInValveVpk} from "./source-vpk-model.mjs";
-import {readGmaIndexR213,readGmaAssetR213} from "./source-extended-asset-audit-r213.mjs";
+import {readGmaIndexR213,readGmaAssetR213} from "./source-extended-asset-audit.mjs";
 
 const MAX_ASSET_BYTES=8*1024*1024;
 const MAX_REFERENCES=200;

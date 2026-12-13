@@ -41,7 +41,7 @@ import {digest,VmfError} from "./vmf-lossless.mjs";
 import {inspectNativeBsp} from "./source-native-compile.mjs";
 import {SOURCE1_R349_COMPILE_SCHEMA,DEFAULT_COMPILER_DIRECTORY,
  DEFAULT_GAME_DIRECTORY,compilerIdentity,entryById,runCompile} from
- "./source-compile-baseline-r349.mjs";
+ "./source-compile-baseline.mjs";
 
 export const SOURCE1_R351_PROVENANCE_SCHEMA="source1-r351-bsp-provenance-audit-v1";
 export const NATIVE_REPORT_SCHEMA="source1-native-three-stage-compile-review-v1";
