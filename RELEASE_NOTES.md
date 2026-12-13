@@ -2,12 +2,12 @@
 
 ## Highlights
 
-- **Standalone Zero-Dependency Core**: Pure Node.js (`>=22`, `0 node_modules`) Source 1 map editor engine extracted cleanly into 9 core kernels (`src/core/*`) and 4 application modules (`src/app/*`).
-- **18 Orthogonal Commands (CLI + MCP + ESM SDK)**: Uniform compact JSON I/O, atomic batch execution with rollback (`execBatch`), named checkpoints, and self-healing error payloads.
-- **First-Principles Safety Gates**:
-  - Binary ground truth parsers for `.vpk`, `.vtf`, `.mdl`/`.vvd` (LOD0 vertices + `AngleMatrix`), and `.bsp` lumps/pakfiles.
-  - All 23 official Valve Hammer `Alt+P` checks + 9 deterministic auto-repairs.
-  - Global 3D spatial integrity audit (3D overlap, Z-fight, rotated `.vvd` prop clipping, exposed `NODRAW` closure, 6-face contact graph).
-  - Baseline BSP `vrad` flag conservation & lossless Cubemap carry-over.
-- **Built-in 2D/3D AI Vision**: Pure-Node 2D orthographic PNG renderer (`xy`/`xz`/`yz`) and 3D multi-view renderer.
-- **Reproducible Example & Dual-OS CI**: Includes `examples/demo-room/` generated live via `bin/ai-hammer.mjs` and a 252-test headless core suite running on Windows and Ubuntu.
+- **Standalone Zero-Dependency Engine**: Pure Node.js (`>=22`, `0 node_modules`) Source 1 map editor split into 9 core modules (`src/core/*`) and 4 application modules (`src/app/*`), with automatic cross-drive Steam library discovery (`src/steam-paths.mjs`).
+- **18 Commands (CLI + MCP + ESM SDK)**: Compact JSON I/O, atomic batch execution with rollback (`execBatch`), named checkpoints, and structured error payloads.
+- **Direct Binary Parsing & Automated Map Checks**:
+  - Reads `.vpk` archives, `.vtf` pixel data, `.mdl`/`.vvd` real mesh vertices, and `.bsp` lumps/pakfiles directly in pure JavaScript.
+  - Implements all 23 official Valve Hammer `Alt+P` checks with 9 auto-fixes.
+  - Audits 3D brush overlaps, coplanar Z-fighting, rotated `.vvd` prop clipping, exposed `NODRAW` faces, floating props, and entity I/O chains.
+  - Preserves baseline `.bsp` VRAD lighting flags and cubemaps when re-compiling existing maps.
+- **Built-in 2D & 3D Previews**: Pure-Node 2D orthographic PNG renderer (`xy`/`xz`/`yz` with real `.vvd` prop silhouettes) and textured 3D multi-view renderer.
+- **Reproducible Showcase & Dual-OS CI**: Includes [`examples/courtyard-pavilion/`](./examples/courtyard-pavilion/README.md) (authored by Gemini 4 Neon, Medium reasoning) with real Garry's Mod in-game renders, plus a 252-test headless core suite verified on Windows and Ubuntu.
