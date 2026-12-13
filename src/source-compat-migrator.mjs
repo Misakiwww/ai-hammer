@@ -92,15 +92,33 @@ export const CSGO_REMOVE_WEAPONS = Object.freeze(new Set([
 ]));
 
 export const CSGO_MODEL_REMAP = Object.freeze({
+  // World/viewmodel weapon props: remap CS:GO-only & viewmodel (v_*) props to clean GMod/CS:S world models (w_*)
+  "models/weapons/v_rif_ak47.mdl": "models/weapons/w_rif_ak47.mdl",
+  "models/weapons/v_rif_aug.mdl": "models/weapons/w_rif_aug.mdl",
+  "models/weapons/v_rif_sg556.mdl": "models/weapons/w_rif_sg552.mdl",
+  "models/weapons/w_rif_sg556.mdl": "models/weapons/w_rif_sg552.mdl",
+  "models/weapons/v_smg_p90.mdl": "models/weapons/w_smg_p90.mdl",
   "models/weapons/w_rif_m4a1_s.mdl": "models/weapons/w_rif_m4a1.mdl",
   "models/weapons/w_pist_p250.mdl": "models/weapons/w_pist_p228.mdl",
   "models/weapons/w_pist_hkp2000.mdl": "models/weapons/w_pist_usp.mdl",
+  "models/weapons/w_pist_223.mdl": "models/weapons/w_pist_usp.mdl",
+  "models/weapons/w_pist_cz_75.mdl": "models/weapons/w_pist_fiveseven.mdl",
+  "models/weapons/w_pist_revolver.mdl": "models/weapons/w_pist_deagle.mdl",
+  "models/weapons/w_pist_tec9.mdl": "models/weapons/w_pist_elite.mdl",
   "models/weapons/w_snip_scar20.mdl": "models/weapons/w_snip_sg550.mdl",
-  "models/weapons/v_snip_scar20.mdl": "models/weapons/v_snip_sg550.mdl",
+  "models/weapons/v_snip_scar20.mdl": "models/weapons/w_snip_sg550.mdl",
   "models/weapons/w_shot_nova.mdl": "models/weapons/w_shot_m3super90.mdl",
-  "models/weapons/v_shot_nova.mdl": "models/weapons/v_shot_m3super90.mdl",
+  "models/weapons/v_shot_nova.mdl": "models/weapons/w_shot_m3super90.mdl",
   "models/weapons/w_snip_awp_icon.mdl": "models/weapons/w_snip_awp.mdl",
+  "models/weapons/w_eq_incendiarygrenade.mdl": "models/weapons/w_eq_fraggrenade.mdl",
+  "models/weapons/w_eq_healthshot.mdl": "models/items/healthkit.mdl",
+  // CS:GO-only environment/prop models -> native GMod/HL2/CS:S equivalents
   "models/props/de_tvstation/studio_spotlight_small.mdl": "models/props_wasteland/light_spotlight01_lamp.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_light_fixture/nuke_light_fixture.mdl": "models/props_c17/light_cagelight02_on.mdl",
+  "models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.mdl": "models/props_phx/misc/soccerball.mdl",
+  "models/props/coop_cementplant/coop_shelf/coop_shelf.mdl": "models/props_c17/shelfunit01a.mdl",
+  "models/props_office/desk_01.mdl": "models/props/cs_office/table_meeting.mdl",
+  "models/player/ctm_st6_vest.mdl": "models/items/item_item_crate.mdl",
 });
 
 export const CSGO_UNSUPPORTED_KEYVALUES = Object.freeze(new Set([
