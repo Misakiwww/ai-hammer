@@ -1,49 +1,62 @@
 <div align="center">
-  <!-- 在此处放置你的项目 Logo（例如 <img src="./assets/logo.png" alt="AI-Hammer Logo" width="144" height="144" />） -->
+  <!-- 在此处放入你的项目 Logo：<img src="./assets/logo.png" alt="AI-Hammer" width="144" height="144" /> -->
   <h1>AI-Hammer</h1>
-  <p><strong>零依赖、纯 AI 原生的 Source 1 地图编辑内核与 MCP 服务器。</strong></p>
-  <p>基于第一性原理打造，让 AI Agent 能够真正自主建造、物理审计、自动修错、渲染审图并编译出可玩的 Source / Garry's Mod 地图。</p>
+  <p>面向 AI Agent 的零依赖 Source 1 地图编辑引擎、CLI 工具与 MCP 服务器。</p>
 
   <p>
     <a href="./README.md">English</a> ·
     <a href="#快速开始">快速开始</a> ·
-    <a href="#为什么做-ai-hammer与-hammer-mcp-的本质区别">核心差异</a> ·
-    <a href="#18-个正交命令">18 个正交命令</a> ·
-    <a href="./examples/demo-room/README.md">可复现示例</a> ·
-    <a href="./docs/ARCHITECTURE.md">第一性原理架构</a>
+    <a href="#效果展示">效果展示</a> ·
+    <a href="#命令一览">命令一览</a> ·
+    <a href="#与其他方案对比">对比</a>
   </p>
 
   <p>
     <a href="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml"><img src="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js >=22" />
-    <img src="https://img.shields.io/badge/运行时依赖-0-22D3EE" alt="零依赖" />
-    <img src="https://img.shields.io/badge/协议-MCP%20%28JSON--RPC%202.0%29-F59E0B" alt="MCP" />
-    <img src="https://img.shields.io/badge/协议-MIT-blue" alt="MIT 协议" />
+    <img src="https://img.shields.io/badge/node-%3E%3D22-339933" alt="Node >=22" />
+    <img src="https://img.shields.io/badge/dependencies-0-22D3EE" alt="零依赖" />
+    <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-F59E0B" alt="MCP" />
+    <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT" />
   </p>
 </div>
 
 ---
 
-## AI-Hammer 是什么？
+## 简介
 
-**AI-Hammer** 是一套独立的、无头（Headless）、**零运行时第三方依赖**（无需 `node_modules`，仅需 Node.js `>=22`）的 **Source 1**（Garry's Mod / Counter-Strike: Source）AI 原生地图编辑引擎。
+**AI-Hammer** 让 AI 编程助手（Claude Code、Cursor、Codex 等）能够通过命令行或 MCP 协议，直接创建、检查、修复、渲染并编译 **Source 1**（Garry's Mod / Counter-Strike: Source）地图。
 
-它不是给传统 Hammer GUI 套一层薄薄的遥控外壳，而是用纯 Node.js 从底层实现了完整的地图工程栈：**字节级无损 VMF 编辑、精确 CSG 几何内核、`.vpk`/`.vtf`/`.mdl`/`.vvd`/`.bsp` 二进制解析、全局 3D 空间物理不变式门禁、2D/3D 观测视口以及原生 `vbsp`/`vvis`/`vrad` 编译编排**，并通过 **18 个正交命令**以 CLI、ESM SDK 和标准 **MCP Server** 对外暴露。
+项目基于纯 **Node.js `>=22`** 编写，**零第三方运行时依赖**（不需要 `node_modules`）。它不是给旧版 Hammer GUI 套一层点击脚本，而是直接用代码实现了 VMF 读写、CSG 笔刷运算、二进制资产解析、地图错误检查、2D/3D 预览渲染以及 `vbsp`/`vvis`/`vrad` 编译调用。
+
+### 主要功能
+
+- **无损 VMF 编辑**：按字节保留原文件格式，支持原子批处理（`execBatch`）、命名检查点与出错自动回滚。
+- **CSG 几何与参数化构件**：支持基础几何体、切割/挖空/中空、UV 对齐，以及开洞墙、楼梯、楼板、台面和栏杆等常用建筑构件。
+- **直接解析二进制资产**：直接读取 `.vpk` 压缩包、`.vtf` 贴图像素、`.mdl`/`.vvd` 真实模型顶点和 `.bsp` 内部数据，不靠猜文本字段。
+- **自动查错与修复**：覆盖 Valve Hammer 官方 23 项 `Alt+P` 检查与 9 类自动修复，同时检测 3D 笔刷重叠、共面闪烁（Z-fighting）、模型穿模、拆墙暴露 `NODRAW` 面、悬空道具和断链实体 I/O。
+- **内置 2D / 3D 预览图**：自动生成带刻度的 2D 正交三视图（`xy`/`xz`/`yz`）和多视角 3D 渲染图，方便 AI 在编译前看图核对结构。
+- **老图安全二改**：重新编译现有地图时，自动读取原 `.bsp` 的光照参数和 Cubemap，避免烘焙光照和环境反射丢失。
 
 ---
 
-## 为什么做 AI-Hammer？与 `hammer-mcp` 的本质区别
+## 效果展示
 
-传统 Hammer / Hammer++ 是为自带三维空间直觉与肉眼闭环的人类设计的。给旧 GUI 挂一层 MCP 桥接，适合人工做图时的零碎辅助；但一旦让 AI 独立建整图或二改复杂商业老图，缺乏底层物理真相与硬门禁就会频繁穿模、漏水、丢光照或断 I/O 机制。
+完整可复现脚本和 `.vmf` 见 [`examples/demo-room/`](./examples/demo-room/README.md)。
 
-| 对比维度 | 外挂 GUI 桥接（`hammer-mcp` 类） | **AI-Hammer** |
-| :--- | :--- | :--- |
-| **架构定位** | 注入已打开的 Hammer / Hammer++ 的人工副驾驶 | **独立无头 AI 原生引擎**（零依赖、原子批处理回滚、自愈错误载荷） |
-| **真相源** | 主要依赖 `.vmf` 文本、`.fgd` 或编辑器内存状态 | **二进制真相优先**：直接解析 `.vvd` LOD0 真实顶点 + `AngleMatrix`、`.mdl` 标志位、`.vtf` 像素/Mip 链、`.bsp` Lumps & Pakfile |
-| **空间防穿模** | 依赖人工肉眼审批与基础漏水检测 | **全局 3D 不变式门禁**：体积互斥、共面 Z-Fight、旋转 `.vvd` 刚体净空、拆墙暴露 `NODRAW` 封闭检测、6 面物理接触图 |
-| **AI 视觉闭环** | 依赖外部截屏或无内置渲染 | **内置 2D 正交三视图 PNG**（支持旋转 `.vvd` 凸包投影）、材质 Contact Sheet 与 3D 多机位审图 |
-| **老图无损二改** | 常规编译易丢失烘焙状态或破坏原图机制 | **字节级无损 VMF**、基线 BSP `vrad` 参数守恒、Cubemap 无损继承、全图 I/O 小游戏机制审计与修复 |
-| **人工 GUI / Source 2** | 原生支持 Hammer++ 实时交互；部分只读 Source 2 | 纯无头 Source 1 引擎（产物为标准 `.vmf`，随时可用 Hammer++ 打开精修） |
+### 1. AI-Hammer 2D 正交工程图
+| 俯视图（`XY`） | 正视图（`XZ`） |
+| :---: | :---: |
+| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
+
+### 2. AI-Hammer 内置 3D 视口渲染
+| 3D 视角 A | 3D 视角 B |
+| :---: | :---: |
+| ![Demo Room 3D View 1](./examples/demo-room/view3d-1.png) | ![Demo Room 3D View 2](./examples/demo-room/view3d-2.png) |
+
+### 3. Hammer / Hammer++ 与游戏内实际渲染
+| Hammer / Hammer++ 编辑器实景 | 游戏内实机渲染（Garry's Mod / CS:S） |
+| :---: | :---: |
+| *用 Hammer++ 打开 `demo-room.vmf` 截图后保存为 `examples/demo-room/hammer-editor.png`* | *将编译好的 `.bsp` 进游戏截图后保存为 `examples/demo-room/in-game.png`* |
 
 ---
 
@@ -55,19 +68,17 @@
 git clone https://github.com/Misakiwww/ai-hammer.git
 cd ai-hammer
 
-# 查看全部 18 个正交命令与 JSON Schema
+# 查看全部 18 个命令与参数 Schema
 node bin/ai-hammer.mjs help
 
-# 环境体检（自动检测 Steam / GMod / VPK / FGD / vbsp+vvis+vrad / Chrome）
+# 检查本机 Windows Source 1 环境（Steam、GMod、VPK、FGD、vbsp/vvis/vrad、Chrome）
 node bin/ai-hammer.mjs doctor
 
-# 运行无游戏依赖的核心测试套件（252 项单测与契约测试）
+# 运行无游戏依赖测试套件（252 项测试，Windows 与 Linux 均可直接跑通）
 npm test
 ```
 
-### 2. 作为 MCP Server 接入（Claude Code / Cursor / Codex / Antigravity）
-
-在你的 MCP 客户端配置中加入：
+### 2. 接入 MCP 客户端
 
 ```json
 {
@@ -80,48 +91,53 @@ npm test
 }
 ```
 
-### 3. 两行命令现场跑出你的第一张地图与三视图
+### 3. 用命令行生成示例地图
 
 ```bash
 node bin/ai-hammer.mjs new examples/demo-room/demo-room.vmf
 node bin/ai-hammer.mjs batch --vmf examples/demo-room/demo-room.vmf --input-file examples/demo-room/ops.json --save
 ```
 
-| 俯视图（`XY` 正交 PNG） | 正视图（`XZ` 正交 PNG） |
-| :---: | :---: |
-| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
-
-> 完整操作剧本与生成的 `.vmf` 见 [`examples/demo-room/README.md`](./examples/demo-room/README.md)。
-
 ---
 
-## 18 个正交命令
+## 命令一览
 
-所有命令均返回紧凑、确定性的 JSON，并在参数或业务拒收时返回自愈错误载荷（`code` / `field` / `expected` / `suggestions`）：
+全部 18 个命令均输出紧凑 JSON，参数或校验不通过时返回具体错误码和修正建议。
 
-| 域 | 命令 | 核心能力 |
+| 分组 | 命令 | 说明 |
 | :--- | :--- | :--- |
-| **文档** | `doc.info`, `doc.checkpoint` | 字节级无损 VMF、严格单调 ID、命名检查点与事务回滚 |
-| **资产** | `assets.materials`, `assets.contact_sheet`, `assets.model` | 真实 VPK/VMT/VTF 像素统计、PNG 材质色卡、MDL 语义朝向与静态道具合法性校验 |
-| **几何** | `geo.primitive`, `geo.csg`, `geo.construct` | 精确 `clipWinding` CSG、Clip/Carve/Hollow、参数化开洞墙/楼梯/楼板/台面/栏杆 |
-| **表面** | `surface.edit`, `surface.detail` | 面对齐/世界对齐 UV（`dot == 0`）、Lightmap Scale、平滑组、Displacement 与 Overlay/Decal |
-| **实体** | `entity.place`, `entity.logic` | 语义摆件（靠墙/朝向目标）、确定性散布、灯光组、I/O 连接图与四路级联重命名 |
-| **组织** | `org.transform`, `org.structure` | 网格吸附、阵列递增复制、Group/VisGroup、Cordon、Prefab 与 `func_instance` 展开 |
-| **质检** | `inspect.check` | Valve 官方 23 项 `Alt+P` 检查 + 9 类确定性自动修复、漏水/Portal 解析、空间完整度与小游戏机制审计 |
-| **编译与视觉** | `compile.map`, `viewport.render`, `system.doctor` | Draft/Standard/Final-Art 三档编译、基线 BSP VRAD/Cubemap 守恒、2D 三视图 PNG 与 3D 多机位渲染 |
+| **文档** | `doc.info`, `doc.checkpoint` | 查看地图统计、打检查点、回滚修改 |
+| **资产** | `assets.materials`, `assets.contact_sheet`, `assets.model` | 搜索 VPK 材质、生成贴图色卡、检查 `.mdl` 包围盒与朝向 |
+| **几何** | `geo.primitive`, `geo.csg`, `geo.construct` | 创建笔刷、切割/挖空/中空、生成开洞墙/楼梯/楼板/台面 |
+| **表面** | `surface.edit`, `surface.detail` | 换材质、对齐 UV、调 Lightmap 精度、Displacement 与 Overlay/Decal |
+| **实体** | `entity.place`, `entity.logic` | 放置实体、按墙面/目标自动对齐道具朝向、读写实体 I/O 关系 |
+| **组织** | `org.transform`, `org.structure` | 移动/旋转/对齐网格、阵列复制、VisGroup、Cordon、Prefab 与 `func_instance` |
+| **检查** | `inspect.check` | 运行 23 项 `Alt+P` 检查与自动修复、漏水探测、3D 穿模和小游戏 I/O 诊断 |
+| **编译与渲染** | `compile.map`, `viewport.render`, `system.doctor` | 调用 `vbsp`/`vvis`/`vrad` 预设、生成 2D/3D 预览图、环境体检 |
 
 ---
 
-## 能力与诚实边界
+## 与其他方案对比
 
-- **跨平台（Windows / Linux / macOS，Node `>=22`）零游戏依赖可用**：无损 VMF 编辑、CSG 几何、二进制格式解析、23 项 `Alt+P` 检查、空间物理审计、2D 正交 PNG 渲染、MCP Server 以及全部 252 项核心单测。
-- **需要本机 Windows Source 1 环境的能力**：读取你本机安装的 Steam VPK/FGD 资产，以及调用原生 `vbsp.exe` / `vvis.exe` / `vrad.exe` 编译 `.bsp`（已在 Garry's Mod 与 Counter-Strike: Source 实测）。
-- **明确不做**：不支持 Source 2（`.vmap` / CS2）；不提供人工桌面实时 3D GUI（产物 `.vmf` 可随时用 Hammer++ 打开做人工精修）；不分发任何 Valve 二进制或游戏资产。
+| | 传统 Hammer / Hammer++ | GUI 桥接型 `hammer-mcp` | **AI-Hammer** |
+| :--- | :--- | :--- | :--- |
+| **适用对象** | 人工制图 | 人工制图 + AI 辅助 | AI 自主建图与批量自动化 |
+| **是否依赖打开 Hammer 界面** | 是 | 是 | 否（纯无头 CLI & MCP） |
+| **`.vvd`/`.vtf`/`.bsp` 二进制解析** | 编辑器内部 | 多以 VMF/FGD 文本为主 | 内置纯 JS 二进制解析 |
+| **3D 重叠与模型穿模自动检查** | 靠肉眼查看 | 靠肉眼查看 | 自动空间检查 |
+| **批处理回滚与错误自愈** | 手动 Ctrl+Z | 依赖宿主 GUI | 原子批处理回滚 + 结构化错误提示 |
+| **人工精修 / Source 2** | 最适合人工手调 | 支持实时界面 / 部分只读 Source 2 | 仅限 Source 1（生成的 `.vmf` 可随时用 Hammer++ 打开） |
 
 ---
 
-## 协议与免责声明
+## 使用边界
 
-本项目基于 **[MIT License](./LICENSE)** 开源。
+- **仅支持 Source 1**：已在 Garry's Mod 和 Counter-Strike: Source 实测，不支持 Source 2（`.vmap` / CS2）。
+- **无桌面 GUI**：定位是无头编辑内核，需要手工精修时直接用 Hammer++ 打开输出的 `.vmf` 即可。
+- **编译依赖 Windows + Source SDK**：编辑、查错、2D 渲染和 252 项单测在 Windows / Linux / macOS 均可运行；调用 `vbsp`/`vvis`/`vrad` 编译 `.bsp` 需要本机 Windows 游戏环境。
 
-本仓库**不包含任何第三方运行时依赖**，不分发任何游戏资产或 Valve SDK 二进制文件。Valve、Source、Hammer、Counter-Strike、Garry's Mod 等商标均归原权利人所有。
+---
+
+## 许可协议
+
+基于 [MIT](./LICENSE) 协议开源。本仓库不包含任何第三方运行时依赖、Valve 编译程序或受版权保护的游戏资产。Valve、Source、Hammer、Counter-Strike 和 Garry's Mod 均为其各自所有者的商标。

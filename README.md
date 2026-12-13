@@ -1,73 +1,84 @@
 <div align="center">
-  <!-- Drop your project logo here (e.g. <img src="./assets/logo.png" alt="AI-Hammer Logo" width="144" height="144" />) -->
+  <!-- Drop your project logo here: <img src="./assets/logo.png" alt="AI-Hammer" width="144" height="144" /> -->
   <h1>AI-Hammer</h1>
-  <p><strong>Zero-dependency, AI-native Source 1 map editor engine &amp; MCP server.</strong></p>
-  <p>Built from first principles so AI agents can author, audit, fix, render, and compile playable Source / Garry's Mod maps without flying blind.</p>
+  <p>A zero-dependency Source 1 map editor, CLI, and MCP server built for AI agents.</p>
 
   <p>
     <a href="./README.zh-CN.md">简体中文</a> ·
     <a href="#quick-start">Quick Start</a> ·
-    <a href="#why-ai-hammer-vs-hammer-mcp">Why AI-Hammer</a> ·
-    <a href="#18-orthogonal-commands">18 Commands</a> ·
-    <a href="./examples/demo-room/README.md">Examples</a> ·
-    <a href="./docs/ARCHITECTURE.md">Architecture</a>
+    <a href="#showcase">Showcase</a> ·
+    <a href="#commands">Commands</a> ·
+    <a href="#how-it-compares">Comparison</a>
   </p>
 
   <p>
     <a href="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml"><img src="https://github.com/Misakiwww/ai-hammer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white" alt="Node.js >=22" />
-    <img src="https://img.shields.io/badge/Dependencies-0-22D3EE" alt="Zero Dependencies" />
-    <img src="https://img.shields.io/badge/Protocol-MCP%20%28JSON--RPC%202.0%29-F59E0B" alt="MCP" />
-    <img src="https://img.shields.io/badge/License-MIT-blue" alt="MIT License" />
+    <img src="https://img.shields.io/badge/node-%3E%3D22-339933" alt="Node >=22" />
+    <img src="https://img.shields.io/badge/dependencies-0-22D3EE" alt="Zero Dependencies" />
+    <img src="https://img.shields.io/badge/MCP-JSON--RPC%202.0-F59E0B" alt="MCP" />
+    <img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT" />
   </p>
 </div>
 
 ---
 
-## What is AI-Hammer?
+## Overview
 
-**AI-Hammer** is a standalone, headless, **zero-runtime-dependency** (`0 node_modules`, Node.js `>=22`) map editor engine for **Source 1** (Garry's Mod / Counter-Strike: Source).
+**AI-Hammer** lets AI coding agents (Claude Code, Cursor, Codex, etc.) create, inspect, fix, render, and compile **Source 1** (Garry's Mod / Counter-Strike: Source) maps directly from the command line or over MCP.
 
-Instead of wrapping legacy Hammer GUI menus with a thin remote control, AI-Hammer implements the core mapping stack natively in pure JavaScript — **lossless VMF editing, exact CSG brush geometry, binary `.vpk`/`.vtf`/`.mdl`/`.vvd`/`.bsp` parsing, global 3D spatial integrity invariants, 2D/3D inspection viewports, and native `vbsp`/`vvis`/`vrad` orchestration** — exposed through **18 orthogonal commands** via CLI, ESM SDK, and an **MCP (Model Context Protocol)** server.
+It runs on plain **Node.js `>=22`** with **zero npm dependencies** (`0 node_modules`). Instead of scripting mouse clicks on top of the legacy Hammer GUI, AI-Hammer implements VMF editing, CSG brush math, binary asset parsing, map checks, 2D/3D previews, and `vbsp`/`vvis`/`vrad` orchestration directly in code.
+
+### Key Features
+
+- **Lossless VMF Editing**: Byte-preserving KeyValues parser with atomic batch execution (`execBatch`), named checkpoints, and automatic rollback on failure.
+- **CSG Geometry & Parametric Pieces**: Create primitives, clip/carve/hollow brushes, align UVs, and build walls with openings, stairs, floor slabs, counters, and railings.
+- **Direct Binary Parsing**: Reads `.vpk` archives, `.vtf` textures, `.mdl`/`.vvd` real mesh vertices, and `.bsp` lumps/pakfiles without relying on guesswork from text fields.
+- **Automated Map Checks & Repairs**: Runs all 23 Valve Hammer `Alt+P` checks with 9 auto-fixes, plus checks for 3D brush overlap, coplanar Z-fighting, prop clipping, exposed `NODRAW` faces, floating props, and broken entity I/O chains.
+- **Built-in 2D & 3D Previews**: Generates measurable 2D orthographic PNGs (`xy`/`xz`/`yz`) and multi-angle 3D renders so agents can visually verify geometry before compiling.
+- **Safe Existing-Map Rebuilds**: Reads baseline `.bsp` lighting flags and cubemaps so re-compiling edited maps preserves baked lighting and reflections.
 
 ---
 
-## Why AI-Hammer vs. `hammer-mcp`?
+## Showcase
 
-Traditional Hammer / Hammer++ was built for humans who bring 3D spatial intuition and live viewport eyes. Attaching an MCP bridge to a legacy GUI lets an LLM click buttons, but it still flies blind on complex builds or large map edits.
+See [`examples/demo-room/`](./examples/demo-room/README.md) for the reproducible batch script and `.vmf` output.
 
-| Dimension | GUI-Bridge `hammer-mcp` | **AI-Hammer** |
-| :--- | :--- | :--- |
-| **Architecture** | Copilot bridge injecting into an open Hammer / Hammer++ GUI | **Standalone headless engine** (0 runtime deps, atomic batch rollback, self-healing JSON errors) |
-| **Ground Truth** | Relies mainly on `.vmf` text / `.fgd` / editor state | **Binary ground truth**: parses real `.vvd` LOD0 vertices + `AngleMatrix`, `.mdl` flags, `.vtf` pixels/mips, `.bsp` lumps & pakfile |
-| **Spatial Safety** | Relies on human visual approval & basic leak checks | **Global 3D invariants**: brush 3D overlap, coplanar Z-fighting, rotated `.vvd` prop clipping, exposed `NODRAW` closure, 6-face contact graph |
-| **AI Vision** | External viewport screenshots or none | **Built-in 2D ortho PNGs** (XY/XZ/YZ with rotated `.vvd` prop hulls), material contact sheets, and 3D multi-view rendering |
-| **Existing Map Edits** | Standard compile calls can drop baked lighting/cubemaps or break I/O | **Lossless byte-level VMF**, baseline BSP `vrad` profile conservation, Cubemap carry-over, and I/O mechanism audit/repair |
-| **Human GUI / Source 2** | Native Hammer++ live editing; some read Source 2 | Headless Source 1 engine (outputs standard `.vmf` you can open in Hammer++ anytime) |
+### 1. AI-Hammer 2D Orthographic Views
+| Top View (`XY`) | Side Elevation (`XZ`) |
+| :---: | :---: |
+| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
+
+### 2. AI-Hammer 3D Viewport Renders
+| 3D View A | 3D View B |
+| :---: | :---: |
+| ![Demo Room 3D View 1](./examples/demo-room/view3d-1.png) | ![Demo Room 3D View 2](./examples/demo-room/view3d-2.png) |
+
+### 3. Hammer / Hammer++ & In-Game Renders
+| Hammer / Hammer++ Editor | In-Game (Garry's Mod / CS:S) |
+| :---: | :---: |
+| *Add `examples/demo-room/hammer-editor.png` after opening `demo-room.vmf` in Hammer++* | *Add `examples/demo-room/in-game.png` after launching the compiled `.bsp` in-game* |
 
 ---
 
 ## Quick Start
 
-### 1. Clone & Verify (Zero `npm install` Needed)
+### 1. Clone and test (no `npm install` needed)
 
 ```bash
 git clone https://github.com/Misakiwww/ai-hammer.git
 cd ai-hammer
 
-# Inspect all 18 orthogonal commands & JSON schemas
+# List all 18 commands and their JSON schemas
 node bin/ai-hammer.mjs help
 
-# Check local Windows Source 1 toolchain (Steam / GMod / VPK / FGD / vbsp+vvis+vrad / Chrome)
+# Check local Windows Source 1 setup (Steam, GMod, VPK, FGD, vbsp/vvis/vrad, Chrome)
 node bin/ai-hammer.mjs doctor
 
-# Run the headless core test suite (252 tests, no game installation required)
+# Run the headless test suite (252 tests, works on Windows & Linux without a game install)
 npm test
 ```
 
-### 2. Connect as an MCP Server (Claude Code / Cursor / Codex / Antigravity)
-
-Add the following to your MCP client configuration:
+### 2. Add to your MCP client
 
 ```json
 {
@@ -80,64 +91,53 @@ Add the following to your MCP client configuration:
 }
 ```
 
-### 3. Build & Inspect Your First Map via CLI
+### 3. Generate a map from the CLI
 
 ```bash
 node bin/ai-hammer.mjs new examples/demo-room/demo-room.vmf
 node bin/ai-hammer.mjs batch --vmf examples/demo-room/demo-room.vmf --input-file examples/demo-room/ops.json --save
 ```
 
-| Top View (`XY` Ortho PNG) | Side Elevation (`XZ` Ortho PNG) |
-| :---: | :---: |
-| ![Demo Room XY](./examples/demo-room/top-xy.png) | ![Demo Room XZ](./examples/demo-room/side-xz.png) |
-
-> See [`examples/demo-room/README.md`](./examples/demo-room/README.md) for the full batch script and `.vmf` output.
-
 ---
 
-## Architecture Overview
+## Commands
 
-```mermaid
-flowchart LR
-  Agent["AI Agent / MCP Client"] --> Interface["CLI & MCP Server<br/>(18 Orthogonal Commands)"]
-  Interface --> Session["HammerSession<br/>(Atomic Batch / Undo / Checkpoints)"]
-  Session --> Core["9 Core Kernels (src/core/*)<br/>document · assets · geometry · surface<br/>entities · organization · inspector · compiler · viewport"]
-  Core --> GroundTruth["Binary Ground Truth<br/>VPK · VTF · MDL/VVD · BSP · PVS"]
-  Core --> Invariants["Spatial & Mechanism Gates<br/>23 Alt+P · 3D Contact Graph · I/O Audit"]
-  Core --> Toolchain["Native Source 1 Compilers<br/>vbsp · vvis · vrad (Windows)"]
-```
+All 18 commands return structured JSON and clear error payloads (`code`, `field`, `expected`, `suggestions`).
 
-Deep dive into the five engineering axioms: **[docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)**.
-
----
-
-## 18 Orthogonal Commands
-
-Every operation returns compact, deterministic JSON with self-healing error payloads (`code`, `field`, `expected`, `suggestions`).
-
-| Domain | Commands | Highlights |
+| Group | Commands | What they do |
 | :--- | :--- | :--- |
-| **Document** | `doc.info`, `doc.checkpoint` | Lossless VMF model, monotonic IDs, named checkpoints & rollback |
-| **Assets** | `assets.materials`, `assets.contact_sheet`, `assets.model` | Real VPK/VMT/VTF pixel stats, PNG contact sheets, MDL `frontAxis` & static-prop legality |
-| **Geometry** | `geo.primitive`, `geo.csg`, `geo.construct` | Exact `clipWinding` CSG, Clip/Carve/Hollow, parametric walls with openings, stairs, slabs, counters, railings |
-| **Surface** | `surface.edit`, `surface.detail` | Face/world UV alignment (`dot == 0`), lightmap scale, smoothing groups, displacements, overlays/decals |
-| **Entities** | `entity.place`, `entity.logic` | Semantic prop placement (`backAgainst`/`faceTarget`), deterministic sprinkle, lighting rigs, I/O graph & cascade rename |
-| **Organization** | `org.transform`, `org.structure` | Grid snap, Paste-Special arrays, groups/visgroups, cordon, prefabs & `func_instance` expansion |
-| **Inspection** | `inspect.check` | All 23 Valve `Alt+P` checks + 9 deterministic auto-fixes, leak/portal parsing, spatial integrity & minigame I/O audit |
-| **Compile & Vision** | `compile.map`, `viewport.render`, `system.doctor` | Draft/Standard/Final-Art presets, baseline BSP VRAD/Cubemap conservation, 2D ortho PNGs & 3D multi-view renders |
+| **Document** | `doc.info`, `doc.checkpoint` | Inspect map stats, create checkpoints, roll back edits |
+| **Assets** | `assets.materials`, `assets.contact_sheet`, `assets.model` | Search VPK materials, render texture sheets, inspect `.mdl` hulls & front axis |
+| **Geometry** | `geo.primitive`, `geo.csg`, `geo.construct` | Create primitives, clip/carve/hollow brushes, assemble openings/stairs/slabs/counters |
+| **Surface** | `surface.edit`, `surface.detail` | Edit materials, align UVs, set lightmap scale, displacements, overlays & decals |
+| **Entities** | `entity.place`, `entity.logic` | Place point entities, orient props against walls/targets, wire entity I/O graphs |
+| **Organization** | `org.transform`, `org.structure` | Move/rotate/snap, Paste-Special arrays, visgroups, cordon, prefabs & `func_instance` |
+| **Inspection** | `inspect.check` | Run 23 `Alt+P` checks + auto-fixes, leak probes, 3D clipping & minigame I/O audits |
+| **Compile & Render** | `compile.map`, `viewport.render`, `system.doctor` | Run `vbsp`/`vvis`/`vrad` presets, render 2D/3D previews, diagnose local environment |
 
 ---
 
-## Scope & Honest Boundaries
+## How It Compares
 
-- **What works everywhere (Windows / Linux / macOS, Node `>=22`)**: All headless VMF editing, CSG geometry, binary format parsing, 23 `Alt+P` checks, spatial integrity audits, 2D orthographic PNG rendering, MCP server, and the 252-test core suite.
-- **What requires local Windows Source 1 installation**: Reading your local Steam VPK/FGD assets and invoking native `vbsp.exe` / `vvis.exe` / `vrad.exe` to compile `.bsp` files (tested on Garry's Mod & Counter-Strike: Source).
-- **What is intentionally out of scope**: Source 2 (`.vmap` / CS2), real-time 3D GUI editing (open the output `.vmf` in Hammer++ for manual polish), and redistributing Valve binaries or game assets.
+| | Traditional Hammer / Hammer++ | GUI-Bridge `hammer-mcp` | **AI-Hammer** |
+| :--- | :--- | :--- | :--- |
+| **Designed for** | Human mappers | Human mapper + AI assistant | Autonomous AI agents & scripts |
+| **Requires Hammer GUI** | Yes | Yes | No (headless Node.js CLI & MCP) |
+| **Binary `.vvd`/`.vtf`/`.bsp` checks** | Editor-internal | Usually VMF/FGD text only | Built-in pure JS parsers |
+| **3D overlap & prop-clipping checks** | Manual visual check | Manual visual check | Automated spatial audit |
+| **Batch undo & self-healing errors** | Manual Ctrl+Z | Depends on host GUI | Atomic batch rollback + JSON schema hints |
+| **Manual 3D editing / Source 2** | Best for manual polish | Live Hammer++ / some Source 2 read | Source 1 only (open output `.vmf` in Hammer++ anytime) |
 
 ---
 
-## License & Notice
+## Limitations
 
-Released under the **[MIT License](./LICENSE)**.
+- **Source 1 only**: Tested on Garry's Mod and Counter-Strike: Source. Source 2 (`.vmap` / CS2) is not supported.
+- **No desktop GUI**: Designed for headless automation. Open the generated `.vmf` in Hammer++ whenever you want to do manual fine-tuning.
+- **Compiling requires Windows + Source SDK**: Headless editing, checks, 2D rendering, and all 252 tests run on Windows, Linux, and macOS. Running `vbsp`/`vvis`/`vrad` requires a local Windows game installation.
 
-This repository contains **zero third-party runtime dependencies** and redistributes no game assets or Valve SDK binaries. Valve, Source, Hammer, Counter-Strike, and Garry's Mod are trademarks of their respective owners.
+---
+
+## License
+
+[MIT](./LICENSE). This repository includes no third-party dependencies, Valve binaries, or copyrighted game assets. Valve, Source, Hammer, Counter-Strike, and Garry's Mod are trademarks of their respective owners.
