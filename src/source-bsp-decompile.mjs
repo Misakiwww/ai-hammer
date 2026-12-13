@@ -62,6 +62,23 @@ const CONTENTS_WATER=0x20, CONTENTS_AREAPORTAL=0x8000, CONTENTS_PLAYERCLIP=0x100
 const CONTENTS_MONSTERCLIP=0x20000, CONTENTS_ORIGIN=0x1000000, CONTENTS_DETAIL=0x8000000;
 const CONTENTS_TRANSLUCENT=0x10000000, CONTENTS_LADDER=0x20000000;
 const VALID_WORLD_CONTENTS=CONTENTS_SOLID|CONTENTS_WINDOW|CONTENTS_GRATE|CONTENTS_SLIME|CONTENTS_WATER|CONTENTS_AREAPORTAL|CONTENTS_PLAYERCLIP|CONTENTS_MONSTERCLIP|CONTENTS_TRANSLUCENT|CONTENTS_LADDER;
+/**
+ * Strip VBSP-generated env_cubemap patch wrapper from a BSP texdata material name:
+ *   `maps/<mapname>/<base_material>_<x>_<y>_<z>` -> `<base_material>`
+ * Prevents recursive `maps/<new>/maps/<old>/...` path overflow (>128 chars) on recompile.
+ */
+export function stripBspCubemapPatchMaterial(rawName){
+ if(typeof rawName!=="string"||!rawName)return rawName;
+ let cur=rawName.replaceAll("\\","/").trim();
+ const re=/^maps\/[^/]+\/(.+)_-?\d+_-?\d+_-?\d+$/i;
+ for(let guard=0;guard<4;guard++){
+  const m=cur.match(re);
+  if(!m)break;
+  cur=m[1];
+ }
+ return cur;
+}
+
 const DEFAULT_MATERIAL="TOOLS/TOOLSNODRAW";
 
 /** Bytes per leaf record. v20 stores a 32-byte record; v19 stores 56. The two
@@ -627,7 +644,8 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   const info=texinfo[side.texinfo];
   if(!info)throw new VmfError("BSP_DECOMPILE_TEXINFO","Brush side names a missing texinfo record");
   const data=texdata[info.texdata];
-  const name=data?strings[data.nameStringTableID]:null;
+  const rawName=data?strings[data.nameStringTableID]:null;
+  const name=rawName?stripBspCubemapPatchMaterial(rawName):null;
   const resolved=name||fallbackMat;
   if(fallbackMat==="TOOLS/TOOLSPLAYERCLIP"&&resolved.toUpperCase()==="TOOLS/TOOLSNODRAW"){
    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};

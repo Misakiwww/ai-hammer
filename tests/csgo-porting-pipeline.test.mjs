@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   decompileBspToVmf,
   extractBspPakfile,
+  stripBspCubemapPatchMaterial,
   SOURCE1_BSP_VERSIONS,
 } from "../src/source-bsp-decompile.mjs";
 import {
@@ -818,4 +819,15 @@ test("Compat fixes: strip WaterLOD from non-Water VMT, repair sub-4x4 DXT VTF, r
   const outText = mig.bytes.toString("utf8");
   assert.ok(outText.includes("models/props_wasteland/light_spotlight01_lamp.mdl"));
   assert.ok(!outText.includes("env_hudhint"));
+
+  // 4. Strip VBSP cubemap patch material wrapper to avoid >128-char recompile crash
+  assert.equal(
+    stripBspCubemapPatchMaterial("maps/demo_map/de_nuke/nukwater_movingplane2_-3888_1332_-404"),
+    "de_nuke/nukwater_movingplane2"
+  );
+  assert.equal(
+    stripBspCubemapPatchMaterial("maps/outer/maps/inner/plaster/wall01_10_-20_30_40_50_60"),
+    "plaster/wall01"
+  );
+  assert.equal(stripBspCubemapPatchMaterial("concrete/wall_01"), "concrete/wall_01");
 });
