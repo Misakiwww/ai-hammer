@@ -696,3 +696,35 @@ test("Universal GMod minigame runtime probe generator extracts drivers and fails
   assert.throws(() => generateGmodMinigameProbeLua(null), /analyzeMapMechanisms/);
   assert.throws(() => generateGmodMinigameProbeLua({}), /analyzeMapMechanisms/);
 });
+
+test("compileMap forwards custom stageTimeouts and maxBuffer to launcher", async () => {
+  const { compileMap } = await import("../src/core/compiler.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-timeouts-"));
+  try {
+    const vmfPath = join(dir, "sample.vmf");
+    writeFileSync(vmfPath, 'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }\nworld { "id" "1" "classname" "worldspawn" }\n');
+    let seen = null;
+    const res = compileMap({
+      vmfPath,
+      preset: "standard",
+      stageTimeouts: { vbsp: 400000, vvis: 900000, vrad: 1200000 },
+      maxBuffer: 32 * 1024 * 1024,
+      launcher: (ctx) => {
+        seen = ctx;
+        return {
+          stages: [
+            { name: "vbsp", exitCode: 0, timedOut: false, log: "vbsp ok\n" },
+            { name: "vvis", exitCode: 0, timedOut: false, log: "vvis ok\n" },
+            { name: "vrad", exitCode: 0, timedOut: false, log: "vrad ok\n" },
+          ],
+          review: { issues: [] },
+        };
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual(seen.stageTimeouts, { vbsp: 400000, vvis: 900000, vrad: 1200000 });
+    assert.equal(seen.maxBuffer, 32 * 1024 * 1024);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -246,7 +246,9 @@ function readVmf(vmfPath){
  * `<root>/artifacts` under the naming `compileNativeCandidate` accepts, so the
  * existing immutability, SHA pinning, lump checks and log capture all apply; this
  * module only adds the preset argv and the log/leak grading on top. */
-function runNative({root,vmfPath,bytes,preset,game,extra,launch}){
+const DEFAULT_STAGE_TIMEOUTS=Object.freeze({vbsp:300_000,vvis:900_000,vrad:1_200_000});
+
+function runNative({root,vmfPath,bytes,preset,game,extra,stageTimeouts=null,maxBuffer=16*1024*1024,launch}){
  const artifacts=join(resolve(root),"artifacts"),reports=join(resolve(root),"reports");
  mkdirSync(artifacts,{recursive:true});
  mkdirSync(reports,{recursive:true});
@@ -261,16 +263,26 @@ function runNative({root,vmfPath,bytes,preset,game,extra,launch}){
  const sourceSha256=digest(readFileSync(staged));
  const outputBase=(candidateStem+"-"+preset.id+"-"+sourceSha256.slice(0,10))
   .replace(/[^a-z0-9_-]/g,"-").slice(0,56);
+ const mergedTimeouts={...DEFAULT_STAGE_TIMEOUTS,...(stageTimeouts&&typeof stageTimeouts==="object"?stageTimeouts:{})};
  const review=compileNativeCandidate({
   root, candidate:candidateFile, expectedSourceSha256:sourceSha256, outputBase,
   game:game.profile, gameDirectory:game.gameDirectory??undefined,
   compilerDirectory:game.compilerDirectory??undefined,
   extraArgs:extra.observed?{vbsp:extra.vbsp,vvis:extra.vvis,vrad:extra.vrad}:null,
+  stageTimeouts:mergedTimeouts,
+  maxBuffer,
   launch
  });
+ const reviewStages=Array.isArray(review?.stages)?review.stages:[];
  const stages=SOURCE_STAGE_NAMES.map(stage=>{
   const file=join(reports,"native-build-"+outputBase+"-"+stage+".log");
-  return {name:stage,exitCode:null,log:existsSync(file)?readFileSync(file,"utf8"):""};
+  const matched=reviewStages.find(s=>s.name===stage);
+  return {
+   name:stage,
+   exitCode:matched&&matched.exitCode!==undefined?matched.exitCode:null,
+   timedOut:Boolean(matched?.timedOut),
+   log:existsSync(file)?readFileSync(file,"utf8"):""
+  };
  });
  const bspPath=join(artifacts,outputBase+".bsp");
  return {stages,review,outputBase,sourceSha256,
@@ -290,7 +302,7 @@ function runNative({root,vmfPath,bytes,preset,game,extra,launch}){
  * @param {string} [input.root] repository root holding `artifacts/` and `reports/`
  */
 export function compileMap({vmfPath,gameConfig=null,preset="standard",outputDir=undefined,
- launcher=undefined,callerExtraArgs=null,root=process.cwd()}={}){
+ launcher=undefined,callerExtraArgs=null,stageTimeouts=null,maxBuffer=16*1024*1024,root=process.cwd()}={}){
  if(!PRESET_IDS.includes(preset))
   throw new VmfError("COMPILE_PRESET","Unknown preset "+JSON.stringify(preset)+
    "; expected one of "+PRESET_IDS.join(", "));
@@ -305,13 +317,13 @@ export function compileMap({vmfPath,gameConfig=null,preset="standard",outputDir=
   // Injected: the caller owns the process boundary. A test passes a mock here and
   // no compiler binary is ever started.
   run=launcher({root,vmfPath:source.absolute,bytes:source.bytes,preset,gameConfig,
-   extraArgs:callerExtraArgs});
+   extraArgs:callerExtraArgs,stageTimeouts,maxBuffer});
   if(!run||!Array.isArray(run.stages))
    throw new VmfError("COMPILE_LAUNCHER","launcher must resolve {stages:[...]}");
   run={realProcess:false,...run};
  }else{
   run=runNative({root,vmfPath:source.absolute,bytes:source.bytes,
-   preset:COMPILE_PRESETS[preset],game,extra,launch:spawnSync});
+   preset:COMPILE_PRESETS[preset],game,extra,stageTimeouts,maxBuffer,launch:spawnSync});
  }
 
  const stages=run.stages.map(stage=>({name:stage.name,exitCode:stage.exitCode??null,
