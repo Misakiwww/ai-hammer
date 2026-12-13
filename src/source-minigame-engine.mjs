@@ -594,7 +594,7 @@ export function generateGmodMinigameProbeLua(analysis, {
   reportFileName = null,
   maxDrivers = 32,
   delaySeconds = 3.0,
-  exitOnFinish = true,
+  exitOnFinish = false,
 } = {}) {
   if (!analysis || typeof analysis !== "object" || !Array.isArray(analysis.mechanisms)) {
     throw new Error("generateGmodMinigameProbeLua requires a valid analyzeMapMechanisms() result");

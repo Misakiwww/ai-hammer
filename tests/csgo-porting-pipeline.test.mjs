@@ -683,7 +683,6 @@ test("Universal GMod minigame runtime probe generator extracts drivers and fails
   const probe = generateGmodMinigameProbeLua(analysis, {
     mapName: "demo_minigame_map.bsp",
     maxDrivers: 8,
-    exitOnFinish: true,
   });
   assert.equal(probe.schema, "ai-hammer-gmod-probe-v1");
   assert.equal(probe.mapName, "demo_minigame_map");
@@ -692,7 +691,7 @@ test("Universal GMod minigame runtime probe generator extracts drivers and fails
   assert.ok(probe.luaText.includes('if string.lower(game.GetMap()) ~= "demo_minigame_map" then return end'));
   assert.ok(probe.luaText.includes("mg_btn_start"));
   assert.ok(probe.luaText.includes("mg_relay_go"));
-  assert.ok(probe.luaText.includes('RunConsoleCommand("quit")'));
+  assert.ok(!probe.luaText.includes('RunConsoleCommand("quit")'));
 
   assert.throws(() => generateGmodMinigameProbeLua(null), /analyzeMapMechanisms/);
   assert.throws(() => generateGmodMinigameProbeLua({}), /analyzeMapMechanisms/);
