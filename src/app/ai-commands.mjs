@@ -1631,6 +1631,7 @@ define({
       renderWidth: {type: "integer", minimum: 128, maximum: 4096},
       renderHeight: {type: "integer", minimum: 128, maximum: 4096},
       labels: {type: "boolean"},
+      hud: {type: "boolean"},
       dryRun: {type: "boolean"}},
     },
   example: {mode: "ortho2d", plane: "xy", sliceZ: 64, width: 1024,
@@ -1687,6 +1688,7 @@ define({
         height: params.renderHeight ?? undefined,
         mode: params.renderMode ?? "textured",
         labels: params.labels === true,
+        hud: params.hud !== false,
         dryRun: params.dryRun === true
       }).then((view3d) => ({schema: COMMAND_SCHEMA, mode, view3d})));
     }

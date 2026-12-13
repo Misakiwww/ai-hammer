@@ -255,28 +255,28 @@ const FACE_BYTES = 56, TEXINFO_BYTES = 72, TEXDATA_BYTES = 32;
  * `{id,eye,target,fovDeg}` cameras.
  */
 export const VILLA_VIEWS = Object.freeze([
- Object.freeze({id:"exterior-south", label:"南立面外观", kind:"exterior", fovDeg:55,
+ Object.freeze({id:"exterior-south", label:"South Exterior", kind:"exterior", fovDeg:55,
   anchor:{type:"boundary", edge:"south"}, framing:{standoffFrac:0.34, eyeHeightFrac:0.42,
    targetHeightFrac:0.30}}),
- Object.freeze({id:"living-room", label:"客厅", kind:"interior", fovDeg:72,
+ Object.freeze({id:"living-room", label:"Living Room", kind:"interior", fovDeg:72,
   anchor:{type:"prop-role", roles:["seating"], prefer:["furniture_couch01a","furniturecouch001a",
    "sofa.mdl"]}, framing:{eyeHeight:64, targetHeight:46, pullBack:0.55}}),
- Object.freeze({id:"dining", label:"餐厅", kind:"interior", fovDeg:70,
+ Object.freeze({id:"dining", label:"Dining Room", kind:"interior", fovDeg:70,
   anchor:{type:"prop-role", roles:["table"], prefer:["furnituretable002a","furnituretable001a",
    "table_meeting.mdl"]}, framing:{eyeHeight:64, targetHeight:44, pullBack:0.62}}),
- Object.freeze({id:"kitchen", label:"厨房", kind:"interior", fovDeg:70,
+ Object.freeze({id:"kitchen", label:"Kitchen", kind:"interior", fovDeg:70,
   anchor:{type:"floor-material", match:/^TILE\//i}, framing:{eyeHeight:64, targetHeight:48,
    pullBack:0.58}}),
- Object.freeze({id:"master-bedroom", label:"主卧", kind:"interior", fovDeg:70,
+ Object.freeze({id:"master-bedroom", label:"Master Bedroom", kind:"interior", fovDeg:70,
   anchor:{type:"prop-role", roles:["bed"], prefer:["furniturebed001a","furniture_bed"]},
   framing:{eyeHeight:64, targetHeight:42, pullBack:0.66}}),
- Object.freeze({id:"study", label:"书房", kind:"interior", fovDeg:70,
+ Object.freeze({id:"study", label:"Study", kind:"interior", fovDeg:70,
   anchor:{type:"prop-role", roles:["table"], prefer:["furniture_desk01a","desk01a"]},
   framing:{eyeHeight:62, targetHeight:44, pullBack:0.55}}),
- Object.freeze({id:"terrace", label:"露台", kind:"exterior", fovDeg:66,
+ Object.freeze({id:"terrace", label:"Terrace", kind:"exterior", fovDeg:66,
   anchor:{type:"floor-material", match:/^CONCRETE\//i, outdoor:true},
   framing:{eyeHeight:64, targetHeight:40, pullBack:0.60}}),
- Object.freeze({id:"courtyard", label:"庭院", kind:"exterior", fovDeg:62,
+ Object.freeze({id:"courtyard", label:"Courtyard", kind:"exterior", fovDeg:62,
   anchor:{type:"floor-material", match:/FLATGRASS|GRASS|DIRT/i, outdoor:true},
   framing:{eyeHeight:68, targetHeight:38, pullBack:0.70}})
 ]);
@@ -3425,29 +3425,32 @@ function renderView(viewId, options) {
 
   const hud = document.getElementById("hud");
   hud.textContent = "";
-  const meshLine = packet.meshSources
-    ? "props 真网格 " + propsMeshed + " 件 / hull 降级 " + packet.meshSources.hullFallback +
-      " 件  ·  本帧模型三角面 " + propTriangles
-    : "props " + propsDrawn + " 件（无真网格数据）";
-  const lines = [
-    "AI-Hammer 3D Viewport · " + view.label + " (" + view.id + ")",
-    "eye " + view.eye.join(",") + "  →  target " + view.target.join(","),
-    "fov " + view.fovDeg + "°  ·  " + W + "x" + H + "  ·  " + packet.mode,
-    "faces " + drawn + "/" + packet.world.faces.length + "  ·  props " +
-      propsDrawn + "/" + packet.props.length + "  ·  tris " + triangles,
-    meshLine,
-    "曝光 [" + meter.kind + "] ×" + EXPOSURE.toFixed(2) + "  ·  Filmic ACES + sRGB  ·  底光 " +
-      BOUNCE.toFixed(5),
-    "玻璃 " + glassFaces.length + " 面 alpha 混合  ·  发光灯具 " +
-      packet.props.filter(p => p.isLuminaire).length + " 件",
-    "coverage " + (coverage*100).toFixed(1) + "%  ·  anchor " + view.anchorSource,
-    "光照 " + packet.lighting.mode + "  ·  天空为固定渐变，未采样地图 skybox",
-    "envmap 反射 / displacement 细分未实现（见 manifest boundaries）"
-  ];
-  for (const line of lines) {
-    const div = document.createElement("div");
-    div.textContent = line;
-    hud.appendChild(div);
+  const showHud = options?.hud !== false;
+  hud.style.display = showHud ? "" : "none";
+  if (showHud) {
+    const meshLine = packet.meshSources
+      ? "props meshed " + propsMeshed + " / hull fallback " + packet.meshSources.hullFallback +
+        "  ·  prop tris " + propTriangles
+      : "props " + propsDrawn + " (no mesh data)";
+    const lines = [
+      "AI-Hammer 3D Viewport · " + view.label + " (" + view.id + ")",
+      "eye " + view.eye.join(",") + "  →  target " + view.target.join(","),
+      "fov " + view.fovDeg + "°  ·  " + W + "x" + H + "  ·  " + packet.mode,
+      "faces " + drawn + "/" + packet.world.faces.length + "  ·  props " +
+        propsDrawn + "/" + packet.props.length + "  ·  tris " + triangles,
+      meshLine,
+      "exposure [" + meter.kind + "] ×" + EXPOSURE.toFixed(2) + "  ·  Filmic ACES + sRGB  ·  ambient " +
+        BOUNCE.toFixed(5),
+      "glass " + glassFaces.length + " alpha faces  ·  luminaires " +
+        packet.props.filter(p => p.isLuminaire).length,
+      "coverage " + (coverage*100).toFixed(1) + "%  ·  anchor " + view.anchorSource,
+      "lighting " + packet.lighting.mode + "  ·  sky gradient (skybox not sampled)"
+    ];
+    for (const line of lines) {
+      const div = document.createElement("div");
+      div.textContent = line;
+      hud.appendChild(div);
+    }
   }
 
   stats.frames++;
@@ -3517,7 +3520,7 @@ function sceneDigest(scene){
  * implementation is present; the sandbox path writes `dry-run` artifacts. */
 export async function renderVillaViews({root,bspPath,vmfPath,vpkIndexPath,round,
  outDir,views,width=VILLA_DEFAULT_WIDTH,height=VILLA_DEFAULT_HEIGHT,mode="textured",
- labels=false,dryRun=false,captureImpl=null}={}){
+ labels=false,hud=true,dryRun=false,captureImpl=null}={}){
  const workspace=resolve(root??process.cwd());
  if(!Number.isInteger(round)||round<0||round>999)
   refuse("VILLA_ROUND","round must be an integer 0..999");
@@ -3593,7 +3596,7 @@ export async function renderVillaViews({root,bspPath,vmfPath,vpkIndexPath,round,
    const pngPath=join(destination,view.id+".png");
    const captured=await capture({page:stagedPage,out:pngPath,width,height,
     timeoutMs:180000,
-    evaluate:`window.__villaSetView(${JSON.stringify(view.id)},${JSON.stringify({labels})})`});
+    evaluate:`window.__villaSetView(${JSON.stringify(view.id)},${JSON.stringify({labels,hud})})`});
    if(!existsSync(pngPath))refuse("VILLA_CAPTURE_MISSING","No PNG written for view "+view.id);
    const png=readFileSync(pngPath);
    if(png.length<1024)refuse("VILLA_CAPTURE_EMPTY","PNG for "+view.id+" looks empty");

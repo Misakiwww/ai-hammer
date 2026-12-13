@@ -55,26 +55,26 @@ export const GAME_PROFILES=Object.freeze([
  Object.freeze({id:"garrys-mod",label:"Garry's Mod",
   appDirectory:"GarrysMod",gameFolder:"garrysmod",
   evidence:"VERIFIED_IN_REPOSITORY",
-  evidenceNote:"reports/native-build-*.json 与 tests/source-native-compile.test.mjs 使用该工具链的真实构建。",
+  evidenceNote:"Verified with native vbsp/vvis/vrad builds in this repository.",
   stageMarkers:STAGE_MARKERS_COMMON}),
  Object.freeze({id:"counter-strike-source",label:"Counter-Strike: Source",
   appDirectory:"Counter-Strike Source",gameFolder:"cstrike",
   evidence:"VERIFIED_CSS_THREE_STAGE_BUILD",
-  evidenceNote:"P8 用该工具链对 fixtures/residential-living.vmf 跑通 vbsp→vvis→vrad 三阶段并回读 BSP。",
+  evidenceNote:"Verified three-stage vbsp -> vvis -> vrad build and BSP readback on fixtures/residential-living.vmf.",
   stageMarkers:STAGE_MARKERS_COMMON}),
  Object.freeze({id:"half-life-2",label:"Half-Life 2",
   appDirectory:"Half-Life 2",gameFolder:"hl2",
   evidence:"DECLARED_UNVERIFIED",
-  evidenceNote:"同名目录与 Source 1 工具链在发行版里存在，但本仓没有任何一次真实构建证据。",
+  evidenceNote:"Standard Source 1 layout is declared, but no native compile build has been recorded in this repository.",
   stageMarkers:STAGE_MARKERS_COMMON})
 ].map(Object.freeze));
 
 /** Games this product refuses to claim, with the reason measured on disk. */
 export const UNSUPPORTED_GAMES=Object.freeze([
- Object.freeze({id:"counter-strike-2",label:"Counter-Strike 2 (CSGO 分支)",
-  reason:"CS2 是 Source 2；其 bin 目录没有 vbsp/vvis/vrad.exe，本机实测 0 个 Source 1 编译器。",
-  blocks:"在 CS2 上编译。CS2 的地图走 VPK 打包，本仓没有这个解包证据。",
-  observed:"bin 内无 vbsp.exe / vvis.exe / vrad.exe"})
+ Object.freeze({id:"counter-strike-2",label:"Counter-Strike 2 (Source 2)",
+  reason:"CS2 uses Source 2; its bin directory contains no Source 1 vbsp/vvis/vrad.exe compilers.",
+  blocks:"Compiling maps for CS2 is unsupported.",
+  observed:"No vbsp.exe / vvis.exe / vrad.exe found in bin"})
 ].map(Object.freeze));
 
 const sha256=b=>createHash("sha256").update(b).digest("hex");
@@ -134,8 +134,8 @@ export function gameToolchainSkipReason(profile,{installRoot=STEAM_ROOT}={}){
  try{toolchain=inspectGameToolchain({profile,installRoot});}
  catch(error){return "GAME_TOOLCHAIN_PROFILE: "+error.message;}
  if(!toolchain.ok)
-  return "GAME_TOOLCHAIN_MISSING: "+toolchain.label+" 的工具链不完整（缺 "+
-   toolchain.missing.join(", ")+"）；这条断言需要该游戏的 Source 1 编译器实际产物";
+  return "GAME_TOOLCHAIN_MISSING: "+toolchain.label+" toolchain is incomplete (missing "+
+   toolchain.missing.join(", ")+"); this check requires real Source 1 compiler binaries";
  return null;
 }
 
@@ -151,12 +151,12 @@ export function identifyBspGame(bytes){
  const version=buffer.readInt32LE(4);
  if(version!==20)
   return Object.freeze({version,profile:null,status:"UNSUPPORTED_BSP_VERSION",
-   reason:"只处理 Source 1 的 BSP v20；v21 及以上的几何没有被本仓实现读取。R367 实测过：v21 的实体 lump 仍是 Source 1 文本，但本模块不据此判定游戏。"});
+   reason:"Only Source 1 BSP v20 geometry is supported by this reader."});
  const lump=i=>({start:buffer.readInt32LE(8+i*16),length:buffer.readInt32LE(12+i*16)});
  const texdata=lump(2),stringData=lump(43);
  return Object.freeze({version,profile:"source1-v20",status:"SOURCE1_V20",
   texdataBytes:texdata.length,stringDataBytes:stringData.length,
-  reason:"BSP 头是 Source 1 v20；具体是哪款游戏由 gameinfo/mount 决定，头里没有游戏标识。"});
+  reason:"Source 1 BSP v20 header detected; exact target game is determined by gameinfo/mount."});
 }
 
 export {sha256};

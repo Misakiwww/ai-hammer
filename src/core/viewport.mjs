@@ -701,6 +701,7 @@ export function renderOrtho2D({
 
       // Single-Source-of-Truth Prop Projection: draw real rotated .vvd 8-corner silhouette
       // alongside brushes whenever asset directories or explicit model bounds are supplied!
+      let drewPropHull = false;
       if (hasPropSources && entity.model && /^prop_/i.test(entity.classname ?? "")) {
         const normMdl = String(entity.model).replaceAll("\\", "/").toLowerCase();
         const localBox = (customModelBounds instanceof Map ? customModelBounds.get(normMdl) : null)
@@ -726,27 +727,34 @@ export function renderOrtho2D({
               canvas.fillPolygon(hull, COLORS.propFill);
               canvas.strokePolygon(hull, COLORS.propEdge);
               stats.propBoundsDrawn++;
+              drewPropHull = true;
             }
           }
         }
       }
 
+      if (drewPropHull) continue;
+
       const [x, y] = toScreen(entity.origin);
       const isPlayer = entity.classname === "info_player_start" ||
         entity.classname === "info_player_terrorist" ||
         entity.classname === "info_player_counterterrorist";
+      const isDirectional = isPlayer || entity.classname === "light_environment" ||
+        /^prop_/i.test(entity.classname ?? "");
       const color = isPlayer ? COLORS.player : COLORS.entityEdge;
       canvas.fillRect(x - 3, y - 3, 6, 6, color);
-      canvas.line(x - 5, y, x + 5, y, COLORS.entity, 1);
-      canvas.line(x, y - 5, x, y + 5, COLORS.entity, 1);
-      if (!entity.angles) continue;
+      if (isPlayer) {
+        canvas.line(x - 5, y, x + 5, y, COLORS.entity, 1);
+        canvas.line(x, y - 5, x, y + 5, COLORS.entity, 1);
+      }
+      if (!isDirectional || !entity.angles) continue;
       const forward = entityForward(entity.angles);
       const u = forward[mapping.u], v = forward[mapping.v];
       if (Math.hypot(u, v) < 1e-3) continue; // edge-on to this pane: no honest arrow
-      const length = 26;
+      const length = isPlayer ? 14 : 10;
       const magnitude = Math.hypot(u, v);
       canvas.line(x, y, x + u / magnitude * length, y - v / magnitude * length,
-        COLORS.entityArrow, 2);
+        COLORS.entityArrow, 1);
       stats.entityArrows++;
     }
   }
@@ -920,24 +928,24 @@ export function autoGenerateViews(vmfBytesOrText, {fovDeg = DEFAULT_VIEW_FOV} = 
   const targetZ = eyeHeight - 6;
 
   const views = [
-    {id: "exterior-north", label: "外景·北", kind: "exterior", fovDeg,
+    {id: "exterior-north", label: "Exterior North", kind: "exterior", fovDeg,
       eye: [center[0], max[1] + standoff, highZ], target: [center[0], center[1], midZ]},
-    {id: "exterior-south", label: "外景·南", kind: "exterior", fovDeg,
+    {id: "exterior-south", label: "Exterior South", kind: "exterior", fovDeg,
       eye: [center[0], min[1] - standoff, highZ], target: [center[0], center[1], midZ]},
-    {id: "exterior-east", label: "外景·东", kind: "exterior", fovDeg,
+    {id: "exterior-east", label: "Exterior East", kind: "exterior", fovDeg,
       eye: [max[0] + standoff, center[1], highZ], target: [center[0], center[1], midZ]},
-    {id: "exterior-west", label: "外景·西", kind: "exterior", fovDeg,
+    {id: "exterior-west", label: "Exterior West", kind: "exterior", fovDeg,
       eye: [min[0] - standoff, center[1], highZ], target: [center[0], center[1], midZ]},
-    {id: "aerial-three-quarter", label: "鸟瞰三分位", kind: "exterior", fovDeg,
+    {id: "aerial-three-quarter", label: "Aerial Three-Quarter", kind: "exterior", fovDeg,
       eye: [center[0] + standoff * 0.72, min[1] - standoff * 0.72, min[2] + size[2] * 1.1],
       target: [center[0], center[1], lowZ]}
   ];
   /* Interior passes: stand in each plan quarter and look across the centre. */
   const insets = [
-    {id: "interior-southwest", label: "室内·西南", from: [min[0], min[1]], toward: [max[0], max[1]]},
-    {id: "interior-southeast", label: "室内·东南", from: [max[0], min[1]], toward: [min[0], max[1]]},
-    {id: "interior-northeast", label: "室内·东北", from: [max[0], max[1]], toward: [min[0], min[1]]},
-    {id: "interior-northwest", label: "室内·西北", from: [min[0], max[1]], toward: [max[0], min[1]]}
+    {id: "interior-southwest", label: "Interior Southwest", from: [min[0], min[1]], toward: [max[0], max[1]]},
+    {id: "interior-southeast", label: "Interior Southeast", from: [max[0], min[1]], toward: [min[0], max[1]]},
+    {id: "interior-northeast", label: "Interior Northeast", from: [max[0], max[1]], toward: [min[0], min[1]]},
+    {id: "interior-northwest", label: "Interior Northwest", from: [min[0], max[1]], toward: [max[0], min[1]]}
   ];
   for (const room of insets) {
     const from = [
@@ -981,7 +989,7 @@ export function autoGenerateViews(vmfBytesOrText, {fovDeg = DEFAULT_VIEW_FOV} = 
 export async function renderView3D({
   root = null, bspPath, vmfPath, vpkIndexes = null, views = null, outDir = null,
   width = VILLA_DEFAULT_WIDTH, height = VILLA_DEFAULT_HEIGHT, mode = "textured",
-  labels = false, dryRun = false, round = 0
+  labels = false, hud = true, dryRun = false, round = 0
 } = {}) {
   if (typeof bspPath !== "string" || bspPath.length < 5) {
     fail("VIEWPORT_BSP_PATH", "bspPath is required for renderView3D");
@@ -1052,7 +1060,7 @@ export async function renderView3D({
     round: Number.isInteger(round) ? round : 0,
     outDir: destination,
     views: resolvedViews,
-    width, height, mode, labels, dryRun
+    width, height, mode, labels, hud, dryRun
   });
 
   const scene = result.scene;

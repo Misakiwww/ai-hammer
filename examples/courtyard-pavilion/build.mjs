@@ -1,24 +1,28 @@
-import { mkdirSync, copyFileSync, rmSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { HammerSession } from "../../src/index.mjs";
+import { renderOrtho2D } from "../../src/core/viewport.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, "../..");
 const vmfPath = resolve(__dirname, "courtyard-pavilion.vmf");
 
-// Curated verified Source 1 VPK materials (japandi-warm + modern-coastal)
+// Verified stock Source 1 VPK materials (neutral architectural palette, zero blue-cast trim)
 const MAT = {
   sky: "TOOLS/TOOLSSKYBOX",
-  courtyard: "stone/stonefloor003a",
-  poolRim: "stone/stonetrim003a",
-  poolFloor: "tile/tilefloor011a",
-  concrete: "concrete/concretewall021a",
-  plaster: "plaster/infintwllc",
+  grass: "maxofs2d/grass_01",
+  paver: "stone/stonefloor008a",
+  concreteLight: "concrete/concretefloor011a",
+  charcoal: "concrete/concretewall002a",
+  stoneBlock: "de_dust/tilefloor01",
+  plasterWarm: "cs_italy/plasterwall01",
+  plasterWhite: "cs_italy/plasterwall02",
   ceiling: "plaster/milceil001",
-  woodFloor: "wood/milflr002lit",
+  woodFloor: "wood/woodfloor006a",
+  woodFeature: "wood/woodwall009a",
   woodTrim: "wood/woodshelf005a",
-  metalTrim: "metal/drtrimc",
+  poolTile: "tile/tilefloor011a",
   glass: "glass/prodwndwa",
 };
 
@@ -31,7 +35,7 @@ const session = HammerSession.create({
 function must(command, params) {
   const res = session.exec(command, params);
   if (!res.ok) {
-    throw new Error(`${command} failed: ${res.code} — ${res.message} (${JSON.stringify(res)})`);
+    throw new Error(`${command} failed: ${res.code} — ${res.message}`);
   }
   return res.result;
 }
@@ -44,42 +48,61 @@ function block(min, max, material) {
   });
 }
 
-// 1. Sealed skybox enclosure & courtyard ground (x: -512..512, y: -512..512, z: -32..448)
-block([-512, -512, -32], [512, 512, 0], MAT.courtyard);
+// 1. Sealed skybox enclosure & manicured grass lawn base (x: -512..512, y: -512..512, z: -32..448)
+block([-512, -512, -32], [512, 512, 0], MAT.grass);
 block([-512, -512, 432], [512, 512, 448], MAT.sky);
 block([-528, -512, -32], [-512, 512, 448], MAT.sky);
 block([512, -512, -32], [528, 512, 448], MAT.sky);
 block([-512, -528, -32], [512, -512, 448], MAT.sky);
 block([-512, 512, -32], [512, 528, 448], MAT.sky);
 
-// 2. Courtyard perimeter low walls with metal coping
-block([-448, -448, 0], [-432, -64, 88], MAT.concrete);
-block([-450, -450, 88], [-430, -64, 94], MAT.metalTrim);
-block([432, -448, 0], [448, -64, 88], MAT.concrete);
-block([430, -450, 88], [450, -64, 94], MAT.metalTrim);
-block([-432, -448, 0], [-128, -432, 88], MAT.concrete);
-block([-432, -450, 88], [-128, -430, 94], MAT.metalTrim);
-block([128, -448, 0], [432, -432, 88], MAT.concrete);
-block([128, -450, 88], [432, -430, 94], MAT.metalTrim);
+// 2. Courtyard stone-block perimeter walls with non-overlapping charcoal coping
+block([-448, -432, 0], [-432, -64, 80], MAT.stoneBlock);
+block([-450, -432, 80], [-430, -64, 86], MAT.charcoal);
 
-// 3. Courtyard reflecting pool (west lawn) & stone entry step
-block([-368, -368, 0], [-144, -176, 4], MAT.poolFloor);
-block([-384, -384, 0], [-128, -368, 16], MAT.poolRim);
-block([-384, -176, 0], [-128, -160, 16], MAT.poolRim);
-block([-384, -368, 0], [-368, -176, 16], MAT.poolRim);
-block([-144, -368, 0], [-128, -176, 16], MAT.poolRim);
-// Stepping walkway from south gate to front door
-block([-96, -400, 0], [96, -112, 4], MAT.poolRim);
-block([-96, -112, 0], [96, -64, 8], MAT.poolRim);
+block([432, -432, 0], [448, -64, 80], MAT.stoneBlock);
+block([430, -432, 80], [450, -64, 86], MAT.charcoal);
 
-// 4. Two-storey modern pavilion shell (x: -384..384, y: -64..352, z: 0..304)
-// Warm wood interior floor
+block([-448, -448, 0], [-112, -432, 80], MAT.stoneBlock);
+block([-450, -450, 80], [-112, -432, 86], MAT.charcoal);
+
+block([112, -448, 0], [448, -432, 80], MAT.stoneBlock);
+block([112, -450, 80], [450, -432, 86], MAT.charcoal);
+
+// 3. Courtyard dark-slate terrace patio, entry stepping stones, and west reflecting pool
+// Main south terrace patio under the overhang & east pergola
+block([-384, -144, 0], [384, -64, 4], MAT.paver);
+block([96, -336, 0], [384, -144, 4], MAT.paver);
+// Entry walkway stepping stones
+block([-96, -400, 0], [96, -144, 4], MAT.concreteLight);
+block([-88, -104, 4], [88, -64, 8], MAT.concreteLight);
+
+// West reflecting pool (clean tile basin + light concrete coping)
+block([-352, -352, 0], [-160, -192, 4], MAT.poolTile);
+block([-368, -368, 0], [-144, -352, 14], MAT.concreteLight);
+block([-368, -192, 0], [-144, -176, 14], MAT.concreteLight);
+block([-368, -352, 0], [-352, -192, 14], MAT.concreteLight);
+block([-160, -352, 0], [-144, -192, 14], MAT.concreteLight);
+
+// East courtyard timber pergola (casts clean architectural slat shadows onto the patio)
+block([128, -320, 4], [140, -308, 128], MAT.charcoal);
+block([356, -320, 4], [368, -308, 128], MAT.charcoal);
+block([128, -320, 128], [368, -308, 138], MAT.charcoal);
+block([128, -308, 128], [140, -144, 138], MAT.charcoal);
+block([356, -308, 128], [368, -144, 138], MAT.charcoal);
+for (let y = -296; y <= -160; y += 28) {
+  block([140, y, 130], [356, y + 6, 138], MAT.woodTrim);
+}
+
+// 4. Two-storey modern pavilion (x: -384..384, y: -64..352, z: 0..304)
+// Warm walnut interior floor
 block([-384, -64, 0], [384, 352, 8], MAT.woodFloor);
 
-// North back wall (full height 8..288)
-block([-384, 336, 8], [384, 352, 288], MAT.plaster);
+// North feature wall (split: warm timber accent behind living room, warm plaster behind study/bar)
+block([-384, 336, 8], [0, 352, 288], MAT.woodFeature);
+block([0, 336, 8], [384, 352, 288], MAT.plasterWarm);
 
-// West wall with wide architectural window opening
+// West wall with wide architectural window
 must("geo.construct", {
   kind: "wall_aperture",
   spec: {
@@ -91,8 +114,8 @@ must("geo.construct", {
     top: 232,
     frame: true,
     glass: true,
-    material: MAT.plaster,
-    frameMaterial: MAT.metalTrim,
+    material: MAT.plasterWarm,
+    frameMaterial: MAT.charcoal,
     glassMaterial: MAT.glass,
   },
 });
@@ -109,13 +132,13 @@ must("geo.construct", {
     top: 264,
     frame: true,
     glass: true,
-    material: MAT.plaster,
-    frameMaterial: MAT.metalTrim,
+    material: MAT.plasterWarm,
+    frameMaterial: MAT.charcoal,
     glassMaterial: MAT.glass,
   },
 });
 
-// South ground-floor facade: 3 bays (left glass window, center entry doorway, right glass window)
+// Ground-floor south facade (light architectural concrete + charcoal mullions + walnut door frame)
 must("geo.construct", {
   kind: "wall_aperture",
   spec: {
@@ -127,8 +150,8 @@ must("geo.construct", {
     top: 140,
     frame: true,
     glass: true,
-    material: MAT.concrete,
-    frameMaterial: MAT.metalTrim,
+    material: MAT.concreteLight,
+    frameMaterial: MAT.charcoal,
     glassMaterial: MAT.glass,
   },
 });
@@ -143,7 +166,7 @@ must("geo.construct", {
     top: 132,
     frame: true,
     glass: false,
-    material: MAT.concrete,
+    material: MAT.concreteLight,
     frameMaterial: MAT.woodTrim,
   },
 });
@@ -158,13 +181,13 @@ must("geo.construct", {
     top: 140,
     frame: true,
     glass: true,
-    material: MAT.concrete,
-    frameMaterial: MAT.metalTrim,
+    material: MAT.concreteLight,
+    frameMaterial: MAT.charcoal,
     glassMaterial: MAT.glass,
   },
 });
 
-// South second-floor panoramic curtain wall (152..288)
+// Second-floor south panoramic volume (warm white plaster contrast above concrete base)
 must("geo.construct", {
   kind: "wall_aperture",
   spec: {
@@ -176,24 +199,24 @@ must("geo.construct", {
     top: 272,
     frame: true,
     glass: true,
-    material: MAT.concrete,
-    frameMaterial: MAT.metalTrim,
+    material: MAT.plasterWhite,
+    frameMaterial: MAT.charcoal,
     glassMaterial: MAT.glass,
   },
 });
 
-// Cantilevered flat roof slab with deep south overhang & dark fascia
+// Cantilevered flat roof slab + non-overlapping dark charcoal parapet fascia
 block([-416, -128, 288], [416, 384, 304], MAT.ceiling);
-block([-420, -132, 288], [420, -128, 308], MAT.metalTrim);
-block([-420, 384, 288], [420, 388, 308], MAT.metalTrim);
-block([-420, -128, 288], [-416, 384, 308], MAT.metalTrim);
-block([416, -128, 288], [420, 384, 308], MAT.metalTrim);
+block([-420, -132, 288], [420, -128, 310], MAT.charcoal);
+block([-420, 384, 288], [420, 388, 310], MAT.charcoal);
+block([-420, -128, 288], [-416, 384, 310], MAT.charcoal);
+block([416, -128, 288], [420, 384, 310], MAT.charcoal);
 
-// Two exterior architectural columns supporting the deep overhang
-block([-368, -112, 0], [-352, -96, 288], MAT.metalTrim);
-block([352, -112, 0], [368, -96, 288], MAT.metalTrim);
+// Slim charcoal steel columns supporting the cantilevered roof overhang
+block([-368, -112, 4], [-356, -100, 288], MAT.charcoal);
+block([356, -112, 4], [368, -100, 288], MAT.charcoal);
 
-// 5. Interior double-height mezzanine slab (east half) + glass railing + cantilevered stairs
+// 5. Interior double-height mezzanine (east half) + glass balustrade + open-riser timber stairs
 must("geo.construct", {
   kind: "storey_slab",
   spec: {
@@ -204,7 +227,6 @@ must("geo.construct", {
   },
 });
 
-// Open-riser timber stair flight ascending along the north wall (x: -192..0, y: 240..328, z: 8..152)
 must("geo.construct", {
   kind: "stair_flight",
   spec: {
@@ -219,7 +241,6 @@ must("geo.construct", {
   },
 });
 
-// Glass balustrade along the mezzanine overlook edge
 must("geo.construct", {
   kind: "railing",
   spec: {
@@ -233,20 +254,29 @@ must("geo.construct", {
   },
 });
 
-// 6. Ground-floor east lounge bar / kitchen island counter
+// 6. Ground-floor lounge counter island
 must("geo.construct", {
   kind: "counter_run",
   spec: {
     bounds: { min: [176, 32, 8], max: [224, 208, 44] },
     axis: "y",
     cabinetMaterial: MAT.woodTrim,
-    counterMaterial: MAT.poolRim,
+    counterMaterial: MAT.concreteLight,
     backsplash: true,
   },
 });
 
-// 7. Grounded real VPK static props (exact .vvd minZ placement, zero clipping/floating)
+// 7. Grounded stock VPK static props + collect exact .vvd bounds for 2D plan projection
+const customModelBounds = new Map();
 function propStatic(model, origin, angles = [0, 0, 0]) {
+  const norm = model.toLowerCase();
+  if (!customModelBounds.has(norm)) {
+    const info = session.exec("assets.model", { model });
+    if (info.ok) {
+      const b = info.result.model?.geometryBounds || info.result.model?.hull;
+      if (b) customModelBounds.set(norm, b);
+    }
+  }
   return must("entity.place", {
     mode: "point",
     classname: "prop_static",
@@ -256,7 +286,7 @@ function propStatic(model, origin, angles = [0, 0, 0]) {
   });
 }
 
-// Ground-floor double-height living area (floor z = 8)
+// Ground-floor double-height living lounge (floor z = 8)
 propStatic("models/props_c17/furniturecouch001a.mdl", [-288, 72, 8 + 16.6], [0, 0, 0]);
 propStatic("models/props_c17/furnituretable001a.mdl", [-196, 72, 8 + 18.2], [0, 0, 0]);
 propStatic("models/props_c17/furniturechair001a.mdl", [-196, 16, 8 + 19.9], [0, 90, 0]);
@@ -271,11 +301,11 @@ propStatic("models/props_c17/furniturechair001a.mdl", [184, 112, 160 + 19.9], [0
 propStatic("models/props_interiors/furniture_lamp01a.mdl", [256, 36, 160 + 33.5], [0, 0, 0]);
 propStatic("models/props_c17/furnitureshelf001a.mdl", [340, 224, 160 + 43.3], [0, 180, 0]);
 
-// Courtyard benches facing the reflecting pool and pavilion (courtyard z = 0)
-propStatic("models/props_c17/bench01a.mdl", [216, -264, 19.6], [0, 135, 0]);
-propStatic("models/props_c17/bench01a.mdl", [-256, -120, 19.6], [0, 270, 0]);
+// Courtyard benches under pergola and beside reflecting pool (patio z = 4)
+propStatic("models/props_c17/bench01a.mdl", [244, -228, 4 + 19.6], [0, 180, 0]);
+propStatic("models/props_c17/bench01a.mdl", [-256, -112, 4 + 19.6], [0, 270, 0]);
 
-// 8. Lighting rig (golden-hour sunlight + warm interior lights + cubemaps + spawn)
+// 8. Golden-hour sunlight + warm interior lights + cubemaps + spawn
 must("entity.place", {
   mode: "point",
   classname: "light_environment",
@@ -289,13 +319,12 @@ must("entity.place", {
   },
 });
 
-const interiorLights = [
+for (const [x, y, z, color] of [
   [-208, 80, 240, "255 236 208 260"],
   [208, 120, 128, "255 232 196 220"],
   [-112, 272, 224, "255 238 214 200"],
   [192, 96, 260, "255 238 212 240"],
-];
-for (const [x, y, z, color] of interiorLights) {
+]) {
   must("entity.place", {
     mode: "point",
     classname: "light",
@@ -315,32 +344,36 @@ for (const [x, y, z] of [
 must("entity.place", {
   mode: "point",
   classname: "info_player_start",
-  origin: [0, -320, 16],
+  origin: [0, -320, 20],
   angles: [0, 90, 0],
 });
 
-// 9. Save VMF, run Alt+P inspection + 2D orthographic renders
+// 9. Save VMF, run Alt+P check, and render 2D plans with real rotated .vvd prop hulls
 const saved = session.save(vmfPath);
 const check = must("inspect.check", { op: "check" });
-const xy = must("viewport.render", {
-  mode: "ortho2d",
+const vmfText = readFileSync(vmfPath, "utf8");
+
+const xy = renderOrtho2D({
+  vmfBytesOrText: vmfText,
   plane: "xy",
   width: 900,
   height: 900,
   showGrid: true,
   showEntities: true,
   showPropBounds: true,
+  customModelBounds,
   label: "courtyard-pavilion (XY plan)",
   outPath: resolve(__dirname, "top-xy.png"),
 });
-const xz = must("viewport.render", {
-  mode: "ortho2d",
+const xz = renderOrtho2D({
+  vmfBytesOrText: vmfText,
   plane: "xz",
   width: 900,
   height: 500,
   showGrid: true,
   showEntities: true,
   showPropBounds: true,
+  customModelBounds,
   label: "courtyard-pavilion (XZ elevation)",
   outPath: resolve(__dirname, "side-xz.png"),
 });
@@ -350,9 +383,8 @@ console.log(JSON.stringify({
   bytes: saved.bytes,
   errors: check.check.errorCount,
   warnings: check.check.warningCount,
-  sealed: check.check.leak?.sealed,
-  brushes: check.check.brushCount,
-  entities: check.check.entityCount,
-  xyPng: xy.view.pngBytes,
-  xzPng: xz.view.pngBytes,
+  propBoundsDrawnXY: xy.stats.propBoundsDrawn,
+  entityArrowsXY: xy.stats.entityArrows,
+  xyPng: xy.pngBytes,
+  xzPng: xz.pngBytes,
 }, null, 2));
