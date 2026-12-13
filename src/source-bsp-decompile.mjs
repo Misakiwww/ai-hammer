@@ -773,7 +773,14 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  const worldSkipped=[];
  for(const brushIndex of modelBrushes[0]){
   const brush=brushes[brushIndex];
-  const isDetail=Boolean(brush&&(brush.contents&CONTENTS_DETAIL)!==0&&(brush.contents&(CONTENTS_WATER|CONTENTS_AREAPORTAL))===0);
+  const isNonSolidTranslucent=Boolean(
+   brush&&(brush.contents&CONTENTS_TRANSLUCENT)!==0&&
+   (brush.contents&(CONTENTS_SOLID|CONTENTS_WATER|CONTENTS_AREAPORTAL|CONTENTS_LADDER))===0
+  );
+  const isDetail=Boolean(
+   brush&&((brush.contents&CONTENTS_DETAIL)!==0||isNonSolidTranslucent)&&
+   (brush.contents&(CONTENTS_WATER|CONTENTS_AREAPORTAL))===0
+  );
   if(isDetail){
    const mark=detailSink.length;
    try{detailSolids.push(emitSolid(brushIndex,detailSink));}
