@@ -851,8 +851,8 @@ test("runDoctor turns a corrupt dependency into a specific, non-throwing diagnos
  const fgd=report.checks.find(entry=>entry.id==="fgd");
  const vpk=report.checks.find(entry=>entry.id==="vpk-index");
  assert.equal(fgd.ok,false);
- assert.match(fgd.detail,/没有.*@ 段|没有任何 @/);
- assert.match(vpk.ok===false?vpk.detail:"",/签名/);
+ assert.match(fgd.detail,/no @ section/i);
+ assert.match(vpk.ok===false?vpk.detail:"",/signature/i);
  assert.equal(report.status,"BLOCKED");
 
  // A truncated index is a *different* failure from a wrong signature.
@@ -861,7 +861,7 @@ test("runDoctor turns a corrupt dependency into a specific, non-throwing diagnos
   compilerDirectory:bin,gameDirectory:game,fgd:join(bin,"garrysmod.fgd"),
   vpkIndex:brokenVpk,chrome}})).checks.find(entry=>entry.id==="vpk-index");
  assert.equal(truncated.ok,false);
- assert.match(truncated.detail,/短于最小头部|头部需要/,
+ assert.match(truncated.detail,/shorter than minimum header|header requires/i,
   "a short index must be reported as truncated, received: "+truncated.detail);
 });
 
