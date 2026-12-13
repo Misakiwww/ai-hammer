@@ -1,0 +1,50 @@
+{
+  "name": "ai-hammer",
+  "version": "0.2.0",
+  "description": "Zero-dependency, AI-native Source 1 map editor engine and MCP server with binary ground truth, CSG geometry, spatial invariants, and 2D/3D viewport inspection.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./src/index.mjs",
+  "bin": {
+    "ai-hammer": "./bin/ai-hammer.mjs",
+    "ai-hammer-mcp": "./bin/ai-hammer-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/index.mjs",
+    "./core/*": "./src/core/*.mjs",
+    "./app/*": "./src/app/*.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "docs/",
+    "examples/",
+    "LICENSE",
+    "README.md",
+    "README.zh-CN.md"
+  ],
+  "keywords": [
+    "source-engine",
+    "hammer",
+    "vmf",
+    "bsp",
+    "garrys-mod",
+    "gmod",
+    "mcp",
+    "model-context-protocol",
+    "ai-agent",
+    "level-editor",
+    "csg"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "ai-hammer": "node bin/ai-hammer.mjs",
+    "ai-hammer:mcp": "node bin/ai-hammer-mcp.mjs",
+    "doctor": "node bin/ai-hammer.mjs doctor",
+    "help": "node bin/ai-hammer.mjs help",
+    "test": "node --test tests/*.test.mjs",
+    "check:cli": "node bin/ai-hammer.mjs help > /dev/null 2>&1 || node bin/ai-hammer.mjs help"
+  }
+}

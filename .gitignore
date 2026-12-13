@@ -1,0 +1,23 @@
+# Dependencies & build artifacts
+node_modules/
+npm-debug.log*
+*.log
+tmp/
+.tmp/
+artifacts/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Local compiled map outputs (keep curated examples/ and tiny unit-test fixtures/)
+*.bsp
+*.prt
+*.lin
+*.vmx
+*.autosave.vmf
+*.session.json
+!fixtures/compiled/*.bsp
+!fixtures/compiled/*.prt

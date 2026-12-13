@@ -1,0 +1,510 @@
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, copyFileSync, unlinkSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+
+export const PORTING_EXTENSIONS_SCHEMA = "source1-porting-extensions-v1";
+
+/* -------------------------------------------------------------------------- */
+/* 1. Displacement (LUMP_DISPINFO 26) -> VMF `dispinfo { ... }` serializer    */
+/* -------------------------------------------------------------------------- */
+
+const fmtNum = (n) => {
+  const v = Number((Number.isFinite(n) ? n : 0).toFixed(6));
+  return v === 0 ? "0" : String(v);
+};
+
+/**
+ * Serialize a restored displacement grid into a standard Hammer VMF `dispinfo {}`
+ * block that `vbsp.exe` compiles directly into LUMP_DISPINFO / LUMP_DISP_VERTS.
+ */
+export function buildDisplacementVmfBlock({
+  power = 2,
+  startPosition = [0, 0, 0],
+  elevation = 0,
+  subdiv = 0,
+  normals = [],
+  distances = [],
+  offsets = [],
+  offsetNormals = [],
+  alphas = [],
+  triangleTags = [],
+  indent = "\t\t\t",
+} = {}) {
+  const p = Math.max(2, Math.min(4, Number(power) || 2));
+  const rowCount = (1 << p) + 1;
+  const lines = [];
+  const i0 = indent;
+  const i1 = indent + "\t";
+  const i2 = indent + "\t\t";
+
+  lines.push(`${i0}dispinfo`);
+  lines.push(`${i0}{`);
+  lines.push(`${i1}"power" "${p}"`);
+  lines.push(`${i1}"startposition" "[${fmtNum(startPosition[0])} ${fmtNum(startPosition[1])} ${fmtNum(startPosition[2])}]"`);
+  lines.push(`${i1}"elevation" "${fmtNum(elevation)}"`);
+  lines.push(`${i1}"subdiv" "${subdiv ? 1 : 0}"`);
+
+  const emitVecGrid = (blockName, grid, defVec) => {
+    lines.push(`${i1}${blockName}`);
+    lines.push(`${i1}{`);
+    for (let r = 0; r < rowCount; r++) {
+      const vals = [];
+      for (let c = 0; c < rowCount; c++) {
+        const idx = r * rowCount + c;
+        const v = grid[idx] || defVec;
+        vals.push(`${fmtNum(v[0])} ${fmtNum(v[1])} ${fmtNum(v[2])}`);
+      }
+      lines.push(`${i2}"row${r}" "${vals.join(" ")}"`);
+    }
+    lines.push(`${i1}}`);
+  };
+
+  const emitScalarGrid = (blockName, grid, defVal) => {
+    lines.push(`${i1}${blockName}`);
+    lines.push(`${i1}{`);
+    for (let r = 0; r < rowCount; r++) {
+      const vals = [];
+      for (let c = 0; c < rowCount; c++) {
+        const idx = r * rowCount + c;
+        vals.push(fmtNum(grid[idx] !== undefined ? grid[idx] : defVal));
+      }
+      lines.push(`${i2}"row${r}" "${vals.join(" ")}"`);
+    }
+    lines.push(`${i1}}`);
+  };
+
+  emitVecGrid("normals", normals, [0, 0, 1]);
+  emitScalarGrid("distances", distances, 0);
+  emitVecGrid("offsets", offsets, [0, 0, 0]);
+  emitVecGrid("offset_normals", offsetNormals, [0, 0, 1]);
+  emitScalarGrid("alphas", alphas, 0);
+
+  if (triangleTags.length > 0) {
+    const triRows = rowCount - 1;
+    lines.push(`${i1}triangle_tags`);
+    lines.push(`${i1}{`);
+    for (let r = 0; r < triRows; r++) {
+      const vals = [];
+      for (let c = 0; c < triRows * 2; c++) {
+        vals.push(String(triangleTags[r * triRows * 2 + c] ?? 0));
+      }
+      lines.push(`${i2}"row${r}" "${vals.join(" ")}"`);
+    }
+    lines.push(`${i1}}`);
+  }
+
+  lines.push(`${i1}allowed_verts`);
+  lines.push(`${i1}{`);
+  lines.push(`${i2}"10" "-1 -1 -1 -1 -1 -1 -1 -1 -1 -1"`);
+  lines.push(`${i1}}`);
+  lines.push(`${i0}}`);
+  return lines.join("\n");
+}
+
+/* -------------------------------------------------------------------------- */
+/* 2. Source 1 LZMA `sprp` decompression + non-1.0 uniform scale handling     */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Decompress a Valve Source 1 LZMA payload (header: "LZMA" + uint32 actualSize
+ * + uint32 lzmaSize + 5-byte LZMA properties + raw stream).
+ */
+export function decompressSourceLzma(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 17 || buffer.toString("ascii", 0, 4) !== "LZMA") {
+    return { ok: false, error: "NOT_SOURCE_LZMA_HEADER", data: null };
+  }
+  const actualSize = buffer.readUInt32LE(4);
+  const lzmaSize = buffer.readUInt32LE(8);
+  if (17 + lzmaSize > buffer.length || actualSize > 128 * 1024 * 1024) {
+    return { ok: false, error: "INVALID_LZMA_BOUNDS", data: null };
+  }
+  // Build standard 13-byte standalone .lzma header (5B props + 8B uncompressed size LE)
+  const stdHeader = Buffer.alloc(13);
+  buffer.copy(stdHeader, 0, 12, 17);
+  stdHeader.writeBigUInt64LE(BigInt(actualSize), 5);
+  const stdPayload = Buffer.concat([stdHeader, buffer.subarray(17, 17 + lzmaSize)]);
+
+  // Decode via system python's stdlib lzma (zero npm dependency)
+  const py = spawnSync(
+    "python",
+    ["-c", "import sys, lzma; sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read()))"],
+    { input: stdPayload, maxBuffer: Math.max(actualSize + 1024, 32 * 1024 * 1024) }
+  );
+  if (py.status !== 0 || !py.stdout || py.stdout.length !== actualSize) {
+    return {
+      ok: false,
+      error: `LZMA_DECOMPRESS_FAILED (status=${py.status}, got=${py.stdout?.length ?? 0}, expected=${actualSize})`,
+      data: null,
+    };
+  }
+  return { ok: true, actualSize, data: py.stdout };
+}
+
+/**
+ * Inspect CS:GO `sprp` v10/v11 uniform scale values. Source 2013 / GMod `prop_static`
+ * ignores non-1.0 uniform scale unless converted to `prop_dynamic_override` with `modelscale`.
+ */
+export function normalizeStaticPropScale(prop, { convertScaledToDynamic = false } = {}) {
+  const scale = Number.isFinite(prop?.uniformScale) ? prop.uniformScale : 1.0;
+  const isScaled = Math.abs(scale - 1.0) > 1e-3;
+  if (!isScaled) {
+    return { classname: "prop_static", scaled: false, scale: 1.0, warning: null };
+  }
+  if (convertScaledToDynamic) {
+    return {
+      classname: "prop_dynamic_override",
+      scaled: true,
+      scale: Number(scale.toFixed(4)),
+      extraKeyvalues: { modelscale: String(Number(scale.toFixed(4))), solid: String(prop.solid ?? 6) },
+      warning: `Scaled static prop (${prop.model}, scale=${scale.toFixed(3)}) converted to prop_dynamic_override`,
+    };
+  }
+  return {
+    classname: "prop_static",
+    scaled: true,
+    scale: Number(scale.toFixed(4)),
+    extraKeyvalues: {},
+    warning: `Non-1.0 static prop scale (${prop.model}, scale=${scale.toFixed(3)}) is unsupported by stock Source 2013 prop_static`,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 3. Audio (Stereo MP3 / Sample Rate -> FFmpeg) + Soundscape + PCF + MDL49   */
+/* -------------------------------------------------------------------------- */
+
+const VALID_SOURCE_RATES = new Set([11025, 22050, 44100]);
+const MPEG1_RATES = [44100, 48000, 32000, 0];
+const MPEG2_RATES = [22050, 24000, 16000, 0];
+const MPEG25_RATES = [11025, 12000, 8000, 0];
+
+export function inspectMp3Header(buf) {
+  let off = 0;
+  if (buf.length >= 10 && buf.toString("ascii", 0, 3) === "ID3") {
+    const sz = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
+    off = 10 + sz;
+  }
+  for (let i = off; i + 4 <= Math.min(buf.length, off + 8192); i++) {
+    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0) {
+      const verBits = (buf[i + 1] >> 3) & 0x3;
+      const srBits = (buf[i + 2] >> 2) & 0x3;
+      const chMode = (buf[i + 3] >> 6) & 0x3; // 3 = Single Channel (Mono)
+      const table = verBits === 3 ? MPEG1_RATES : verBits === 2 ? MPEG2_RATES : verBits === 0 ? MPEG25_RATES : null;
+      const sampleRate = table ? table[srBits] : 0;
+      if (sampleRate > 0) {
+        return { valid: true, sampleRate, isStereo: chMode !== 3, channelMode: chMode };
+      }
+    }
+  }
+  return { valid: false, sampleRate: 0, isStereo: false, channelMode: -1 };
+}
+
+export function inspectWavHeader(buf) {
+  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
+    return { valid: false, sampleRate: 0, channels: 0, bitsPerSample: 0 };
+  }
+  let pos = 12;
+  while (pos + 8 <= buf.length) {
+    const id = buf.toString("ascii", pos, pos + 4);
+    const sz = buf.readUInt32LE(pos + 4);
+    if (id === "fmt " && pos + 24 <= buf.length) {
+      return {
+        valid: true,
+        audioFormat: buf.readUInt16LE(pos + 8),
+        channels: buf.readUInt16LE(pos + 10),
+        sampleRate: buf.readUInt32LE(pos + 12),
+        bitsPerSample: buf.readUInt16LE(pos + 22),
+      };
+    }
+    pos += 8 + sz + (sz % 2);
+  }
+  return { valid: false, sampleRate: 0, channels: 0, bitsPerSample: 0 };
+}
+
+/**
+ * Audit all audio files under `assetDir/sound/` for GMod-hostile stereo MP3s or
+ * non-standard sample rates, and optionally transcode them in-place via `ffmpeg`.
+ */
+export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPath = "ffmpeg" } = {}) {
+  const soundRoot = join(resolve(assetDir), "sound");
+  const issues = [];
+  const transcoded = [];
+  let scanned = 0;
+
+  if (!existsSync(soundRoot)) {
+    return { schema: PORTING_EXTENSIONS_SCHEMA, scanned: 0, issues: [], transcoded: [], dryRun };
+  }
+
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      const lower = ent.name.toLowerCase();
+      if (!lower.endsWith(".mp3") && !lower.endsWith(".wav")) continue;
+      scanned++;
+      const rel = relative(resolve(assetDir), full).replaceAll("\\", "/");
+      const buf = readFileSync(full);
+
+      if (lower.endsWith(".mp3")) {
+        const info = inspectMp3Header(buf);
+        const badRate = info.valid && !VALID_SOURCE_RATES.has(info.sampleRate);
+        if (info.valid && (info.isStereo || badRate)) {
+          issues.push({ file: rel, type: "mp3", isStereo: info.isStereo, sampleRate: info.sampleRate });
+          if (!dryRun) {
+            const tmpOut = full + ".gmodtmp.mp3";
+            try {
+              const r = spawnSync(ffmpegPath, ["-y", "-i", full, "-ac", "1", "-ar", "44100", "-b:a", "128k", tmpOut], { encoding: "utf8" });
+              if (r.status === 0 && existsSync(tmpOut)) {
+                copyFileSync(tmpOut, full);
+                transcoded.push(rel);
+              }
+            } finally {
+              if (existsSync(tmpOut)) try { unlinkSync(tmpOut); } catch {}
+            }
+          }
+        }
+      } else if (lower.endsWith(".wav")) {
+        const info = inspectWavHeader(buf);
+        const badRate = info.valid && !VALID_SOURCE_RATES.has(info.sampleRate);
+        const badBits = info.valid && info.bitsPerSample !== 16;
+        if (info.valid && (badRate || badBits)) {
+          issues.push({ file: rel, type: "wav", sampleRate: info.sampleRate, bitsPerSample: info.bitsPerSample });
+          if (!dryRun) {
+            const tmpOut = full + ".gmodtmp.wav";
+            try {
+              const r = spawnSync(ffmpegPath, ["-y", "-i", full, "-acodec", "pcm_s16le", "-ar", "44100", tmpOut], { encoding: "utf8" });
+              if (r.status === 0 && existsSync(tmpOut)) {
+                copyFileSync(tmpOut, full);
+                transcoded.push(rel);
+              }
+            } finally {
+              if (existsSync(tmpOut)) try { unlinkSync(tmpOut); } catch {}
+            }
+          }
+        }
+      }
+    }
+  };
+  walk(soundRoot);
+  return { schema: PORTING_EXTENSIONS_SCHEMA, scanned, issues, transcoded, dryRun };
+}
+
+/**
+ * Audit soundscapes (`scripts/soundscapes*.txt`), particle files (`particles/*.pcf`),
+ * and StudioMDL binary versions (`models/*.mdl` >= v49).
+ */
+export function auditSoundscapesParticlesAndModels(assetDir) {
+  const root = resolve(assetDir);
+  const soundscapeIssues = [];
+  const particleIssues = [];
+  const mdlV49List = [];
+  let mdlScanned = 0, pcfScanned = 0, soundscapeScanned = 0;
+
+  if (!existsSync(root)) {
+    return { schema: PORTING_EXTENSIONS_SCHEMA, mdlScanned: 0, mdlV49List: [], pcfScanned: 0, particleIssues: [], soundscapeScanned: 0, soundscapeIssues: [] };
+  }
+
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      const lower = ent.name.toLowerCase();
+      const rel = relative(root, full).replaceAll("\\", "/");
+
+      if (lower.endsWith(".mdl")) {
+        mdlScanned++;
+        const buf = readFileSync(full);
+        if (buf.length >= 8 && buf.toString("ascii", 0, 4) === "IDST") {
+          const ver = buf.readInt32LE(4);
+          if (ver >= 49) mdlV49List.push({ file: rel, version: ver });
+        }
+      } else if (lower.endsWith(".pcf")) {
+        pcfScanned++;
+        const head = readFileSync(full).subarray(0, 128).toString("ascii");
+        const m = /encoding\s+binary\s+(\d+)\s+format\s+pcf\s+(\d+)/i.exec(head);
+        const binVer = m ? Number(m[1]) : null;
+        const pcfVer = m ? Number(m[2]) : null;
+        if (binVer !== null && (binVer >= 5 || (pcfVer !== null && pcfVer >= 2))) {
+          particleIssues.push({ file: rel, binaryVersion: binVer, pcfVersion: pcfVer, reason: "CS:GO high-version PCF incompatible with stock GMod" });
+        }
+      } else if (lower.startsWith("soundscapes") && lower.endsWith(".txt")) {
+        soundscapeScanned++;
+        const txt = readFileSync(full, "utf8");
+        if (/soundentry_version|operator_stacks|mixgroups/i.test(txt)) {
+          soundscapeIssues.push({ file: rel, reason: "Contains CS:GO soundentry/operator_stacks syntax unsupported in Source 2013" });
+        }
+      }
+    }
+  };
+  walk(root);
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    mdlScanned,
+    mdlV49Count: mdlV49List.length,
+    mdlV49List,
+    pcfScanned,
+    particleIssues,
+    soundscapeScanned,
+    soundscapeIssues,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 4. Advanced CS:GO VMT Shader Downgrade + Local SteamLibrary VPK Recovery   */
+/* -------------------------------------------------------------------------- */
+
+export function downgradeAdvancedCsgoVmt(vmtText) {
+  let out = String(vmtText);
+  const actions = [];
+
+  if (/^\s*"?Lightmapped_4WayBlend"?/im.test(out)) {
+    out = out.replace(/^\s*"?Lightmapped_4WayBlend"?/im, '"WorldVertexTransition"');
+    out = out.replace(/^\s*"?\$(?:basetexture[34]|texture[34]_.*|blendsoftness|uvscale[1-4]|detail[34]|bumpmap[34])"?\s+[^\r\n]*[\r\n]*/gim, "");
+    actions.push("Lightmapped_4WayBlend->WorldVertexTransition");
+  }
+  if (/^\s*"?(?:Character|CustomWeapon|WeaponDecal|CS_WeaponDecal)"?/im.test(out)) {
+    out = out.replace(/^\s*"?(?:Character|CustomWeapon|WeaponDecal|CS_WeaponDecal)"?/im, '"VertexLitGeneric"');
+    actions.push("CSGO_ModelShader->VertexLitGeneric");
+  }
+  const stripped = out.replace(/^\s*"?\$(?:roughness|tintmasktexture|envmaplightscale|envmaplightscaleminmax|shadowsaturation|shadowsaturationbounds|basealphaenvmapmaskminmaxexp|phongalbedoboost)"?\s+[^\r\n]*[\r\n]*/gim, "");
+  if (stripped !== out) {
+    out = stripped;
+    actions.push("stripped_csgo_shader_params");
+  }
+  const noWaterLod = out.replace(/"WaterLOD"\s*\{\s*\}/gi, "");
+  if (noWaterLod !== out && /"LightmappedGeneric"/i.test(out)) {
+    out = noWaterLod;
+    actions.push("removed_invalid_WaterLOD_proxy");
+  }
+  return { changed: actions.length > 0, actions, vmtText: out };
+}
+
+/**
+ * Scan standard local SteamLibrary folders for Source 1 `*_dir.vpk` archives
+ * (CS:GO, CS:S, HL2, Garry's Mod) and recover any missing asset paths into `outAssetDir`.
+ */
+export function discoverLocalSteamVpks(extraDirs = []) {
+  const candidates = [...extraDirs];
+  for (const drive of ["C:", "D:", "E:", "F:"]) {
+    const common = `${drive}\\SteamLibrary\\steamapps\\common`;
+    if (!existsSync(common)) continue;
+    for (const game of ["Counter-Strike Global Offensive", "Counter-Strike Source", "GarrysMod", "Half-Life 2"]) {
+      const gDir = join(common, game);
+      if (existsSync(gDir)) candidates.push(gDir);
+    }
+  }
+  const vpks = new Set();
+  for (const dir of candidates) {
+    if (!existsSync(dir)) continue;
+    const scanShallow = (d, depth) => {
+      if (depth > 2) return;
+      for (const ent of readdirSync(d, { withFileTypes: true })) {
+        const full = join(d, ent.name);
+        if (ent.isFile() && ent.name.toLowerCase().endsWith("_dir.vpk")) vpks.add(full);
+        else if (ent.isDirectory() && !ent.name.startsWith(".")) scanShallow(full, depth + 1);
+      }
+    };
+    scanShallow(dir, 0);
+  }
+  return [...vpks];
+}
+
+function readCString(buf, pos) {
+  let end = pos;
+  while (end < buf.length && buf[end] !== 0) end++;
+  return { str: buf.toString("utf8", pos, end), next: end + 1 };
+}
+
+function extractPathsFromVpk(dirVpkPath, wantedSet, outAssetDir, dryRun) {
+  const recovered = [];
+  const buf = readFileSync(dirVpkPath);
+  if (buf.length < 12 || buf.readUInt32LE(0) !== 0x55aa1234) return recovered;
+  const ver = buf.readUInt32LE(4);
+  const treeSize = buf.readUInt32LE(8);
+  const headerSize = ver === 1 ? 12 : ver === 2 ? 28 : 0;
+  if (!headerSize || headerSize + treeSize > buf.length) return recovered;
+
+  const basePrefix = dirVpkPath.slice(0, -"_dir.vpk".length);
+  let pos = headerSize;
+  const treeEnd = headerSize + treeSize;
+
+  while (pos < treeEnd) {
+    const extR = readCString(buf, pos);
+    pos = extR.next;
+    if (!extR.str) break;
+    while (pos < treeEnd) {
+      const dirR = readCString(buf, pos);
+      pos = dirR.next;
+      if (!dirR.str) break;
+      while (pos < treeEnd) {
+        const fileR = readCString(buf, pos);
+        pos = fileR.next;
+        if (!fileR.str) break;
+        if (pos + 18 > treeEnd) break;
+        const preloadBytes = buf.readUInt16LE(pos + 4);
+        const archiveIdx = buf.readUInt16LE(pos + 6);
+        const entryOff = buf.readUInt32LE(pos + 8);
+        const entryLen = buf.readUInt32LE(pos + 12);
+        const preloadStart = pos + 18;
+        pos = preloadStart + preloadBytes;
+
+        const normDir = dirR.str === " " ? "" : `${dirR.str}/`;
+        const fullRel = `${normDir}${fileR.str}.${extR.str}`.replaceAll("\\", "/").toLowerCase();
+        if (!wantedSet.has(fullRel)) continue;
+
+        if (!dryRun) {
+          const chunks = [];
+          if (preloadBytes > 0) chunks.push(buf.subarray(preloadStart, preloadStart + preloadBytes));
+          if (entryLen > 0) {
+            if (archiveIdx === 0x7fff) {
+              const absOff = headerSize + treeSize + entryOff;
+              chunks.push(buf.subarray(absOff, absOff + entryLen));
+            } else {
+              const archPath = `${basePrefix}_${String(archiveIdx).padStart(3, "0")}.vpk`;
+              if (!existsSync(archPath)) continue;
+              const archBuf = readFileSync(archPath);
+              chunks.push(archBuf.subarray(entryOff, entryOff + entryLen));
+            }
+          }
+          const dest = join(resolve(outAssetDir), fullRel);
+          mkdirSync(dirname(dest), { recursive: true });
+          writeFileSync(dest, Buffer.concat(chunks));
+        }
+        wantedSet.delete(fullRel);
+        recovered.push({ path: fullRel, sourceVpk: dirVpkPath });
+      }
+    }
+  }
+  return recovered;
+}
+
+export function recoverMissingAssetsFromLocalVpks({
+  missingPaths = [],
+  extraVpkDirs = [],
+  outAssetDir,
+  dryRun = false,
+} = {}) {
+  const wanted = new Set(missingPaths.map((p) => String(p).replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase()).filter(Boolean));
+  const vpks = discoverLocalSteamVpks(extraVpkDirs);
+  const recovered = [];
+  for (const vpk of vpks) {
+    if (wanted.size === 0) break;
+    try {
+      recovered.push(...extractPathsFromVpk(vpk, wanted, outAssetDir, dryRun));
+    } catch {
+      // ignore unreadable archive
+    }
+  }
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    searchedVpkCount: vpks.length,
+    recoveredCount: recovered.length,
+    recovered,
+    stillMissing: [...wanted].sort(),
+  };
+}
