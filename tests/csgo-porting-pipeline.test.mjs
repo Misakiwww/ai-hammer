@@ -31,6 +31,7 @@ import {
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
 import { VmfError } from "../src/vmf-lossless.mjs";
+import { analyzeMapMechanisms, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
 
 function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crate.mdl" } = {}) {
   // Minimal valid v21 BSP with 1 worldspawn entity, 1 CS:GO weapon, 1 sprp v11 static prop
@@ -664,4 +665,34 @@ test("Stage 2 porting extensions: Displacement VMF block, LZMA sprp decompressio
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Universal GMod minigame runtime probe generator extracts drivers and fails closed on invalid input", () => {
+  const sampleVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    'entity { "id" "2" "classname" "func_button" "targetname" "mg_btn_start" connections { "OnPressed" "mg_relay_go,Trigger,,0,-1" } }',
+    'entity { "id" "3" "classname" "logic_relay" "targetname" "mg_relay_go" connections { "OnTrigger" "mg_hurt_floor,Enable,,0,-1" } }',
+    'entity { "id" "4" "classname" "trigger_hurt" "targetname" "mg_hurt_floor" "damage" "100" }',
+  ].join("\n");
+
+  const analysis = analyzeMapMechanisms(sampleVmf);
+  assert.ok(analysis.mechanisms.length >= 1);
+
+  const probe = generateGmodMinigameProbeLua(analysis, {
+    mapName: "demo_minigame_map.bsp",
+    maxDrivers: 8,
+    exitOnFinish: true,
+  });
+  assert.equal(probe.schema, "ai-hammer-gmod-probe-v1");
+  assert.equal(probe.mapName, "demo_minigame_map");
+  assert.equal(probe.reportFileName, "ai_hammer_probe_demo_minigame_map.json");
+  assert.ok(probe.sampledDriverCount >= 2);
+  assert.ok(probe.luaText.includes('if string.lower(game.GetMap()) ~= "demo_minigame_map" then return end'));
+  assert.ok(probe.luaText.includes("mg_btn_start"));
+  assert.ok(probe.luaText.includes("mg_relay_go"));
+  assert.ok(probe.luaText.includes('RunConsoleCommand("quit")'));
+
+  assert.throws(() => generateGmodMinigameProbeLua(null), /analyzeMapMechanisms/);
+  assert.throws(() => generateGmodMinigameProbeLua({}), /analyzeMapMechanisms/);
 });
