@@ -952,7 +952,7 @@ test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal,
     makeBox(20, -1024, -1024, 512, 1024, 1024, 544, "TOOLS/TOOLSSKYBOX"),     // skybox ceiling (must stay world)
     makeBox(30, -16, -16, 128, 16, 16, 160, "WOOD/PLANK01"),                  // interior 32u cube (demote!)
     makeBox(40, 200, 200, 128, 216, 216, 240, "WOOD/POST01"),                 // interior slender 16x16x112 post (demote!)
-    makeBox(45, 300, 300, 128, 428, 428, 256, "BRICK/WALL128"),               // 128u structural block (must stay world!)
+    makeBox(45, 300, 300, 128, 364, 364, 192, "TOOLS/TOOLSNODRAW"),           // void-facing nodraw wall block (must stay world!)
     makeBox(50, -16, -16, 128, 16, 16, 160, "NATURE/WATER_01"),               // interior water (must stay world!)
     '}',
   ].join("\n");

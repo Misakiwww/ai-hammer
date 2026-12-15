@@ -849,10 +849,11 @@ const NEVER_DETAIL_MAT_RE = /(?:skybox|areaportal|toolshint|toolsskip|occluder|w
  *   - large structural walls/floors/ceilings
  */
 export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
-  maxCubeDim = 64,
-  slenderMinorDim = 32,
-  slenderMajorDim = 192,
+  maxCubeDim = 128,
+  slenderMinorDim = 64,
+  slenderMajorDim = 256,
   outerMargin = 64,
+  skipNodrawFacing = true,
   excludeSolidIds = [],
 } = {}) {
   const excludeSet = new Set((excludeSolidIds || []).map((id) => String(id)));
@@ -916,10 +917,14 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     const hasDisp = /\bdispinfo\b/i.test(raw);
     let hasProtectedMat = false;
+    let hasNodrawMat = false;
     for (const mm of raw.matchAll(/"material"\s+"([^"]+)"/gi)) {
       if (NEVER_DETAIL_MAT_RE.test(mm[1])) {
         hasProtectedMat = true;
         break;
+      }
+      if (mm[1].toUpperCase() === "TOOLS/TOOLSNODRAW") {
+        hasNodrawMat = true;
       }
     }
     for (const pm of raw.matchAll(/"plane"\s+"([^"]+)"/gi)) {
@@ -935,12 +940,13 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
       if (minY < gMinY) gMinY = minY; if (maxY > gMaxY) gMaxY = maxY;
       if (minZ < gMinZ) gMinZ = minZ; if (maxZ > gMaxZ) gMaxZ = maxZ;
     }
-    return { ...sp, solidId, raw, minX, minY, minZ, maxX, maxY, maxZ, hasDisp, hasProtectedMat };
+    return { ...sp, solidId, raw, minX, minY, minZ, maxX, maxY, maxZ, hasDisp, hasProtectedMat, hasNodrawMat };
   });
 
   const demoted = [];
   for (const s of analyzed) {
     if (s.hasDisp || s.hasProtectedMat || !Number.isFinite(s.minX)) continue;
+    if (skipNodrawFacing && s.hasNodrawMat) continue;
     if (s.solidId && excludeSet.has(s.solidId)) continue;
     const touchesOuterHull =
       s.minX <= gMinX + outerMargin || s.maxX >= gMaxX - outerMargin ||
