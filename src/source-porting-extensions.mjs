@@ -552,11 +552,43 @@ function buildSolidVtf72(r = 0, g = 0, b = 0) {
   return buf;
 }
 
+const SEMANTIC_SKYBOX_CANDIDATES = {
+  night: ["sky_borealis01", "sky_day03_06", "sky_day01_09"],
+  sunset: ["sky_day02_06", "sky_day01_08", "sky_wasteland02"],
+  desert: ["sky_dust", "sky_wasteland02", "sky_day02_02"],
+  overcast: ["sky_day01_04", "sky_day01_05", "sky_day02_01"],
+  day: ["sky_day01_01", "sky_day01_06", "sky_day02_03"],
+};
+
+export function classifySemanticSkybox(skyname) {
+  const lower = String(skyname || "").trim().toLowerCase();
+  if (!lower || lower === "black" || lower === "nukeblank" || lower === "sky_blank" || lower === "white") {
+    return { category: "solid", candidates: [] };
+  }
+  if (/night|moon|dark|space|star|lunar|midnight|black/.test(lower)) {
+    return { category: "night", candidates: SEMANTIC_SKYBOX_CANDIDATES.night };
+  }
+  if (/sunset|dusk|evening|dawn|orange|red|fire|hell|nether|inferno/.test(lower)) {
+    return { category: "sunset", candidates: SEMANTIC_SKYBOX_CANDIDATES.sunset };
+  }
+  if (/dust|sand|desert|canyon|arid|mirage|anubis/.test(lower)) {
+    return { category: "desert", candidates: SEMANTIC_SKYBOX_CANDIDATES.desert };
+  }
+  if (/fog|mist|rain|storm|overcast|cloud|gray|grey|snow|winter|ice|train|nuke|baggage/.test(lower)) {
+    return { category: "overcast", candidates: SEMANTIC_SKYBOX_CANDIDATES.overcast };
+  }
+  return { category: "day", candidates: SEMANTIC_SKYBOX_CANDIDATES.day };
+}
+
 /**
  * Ensure all 6 skybox faces referenced by a VMF's `world.skyname` exist in
  * `assetDir` (or are recovered from local Steam VPKs). When a CS:GO-only skybox
- * like `black` is absent from every local VPK, synthesizes clean 6-face VMTs +
- * a valid VTF v7.2 so `vbsp` can build the default cubemap with zero errors.
+ * is absent from local VPKs:
+ *   1. For real skyboxes, maps semantically (day/sunset/night/desert/overcast) to
+ *      the closest real 6-face HD skybox available in local CSS/HL2/GMod VPKs and
+ *      emits clean alias VMTs referencing its real textures.
+ *   2. For explicitly blank/solid skyboxes (`black`, `nukeblank`) or environments
+ *      without local Steam VPKs, synthesizes clean 6-face VMTs + VTF v7.2.
  */
 export function ensureSkyboxAssets({
   vmfText,
@@ -583,7 +615,7 @@ export function ensureSkyboxAssets({
     return { schema: PORTING_EXTENSIONS_SCHEMA, skyname, status: "ALREADY_PRESENT", recoveredCount: 0, synthesizedFaces: 0 };
   }
 
-  // First try recovering from local Steam VPKs (GMod / CS:S / HL2 / CS:GO)
+  // First try recovering exact original skybox from local Steam VPKs (GMod / CS:S / HL2 / CS:GO)
   const vpkRes = recoverMissingAssetsFromLocalVpks({
     missingPaths: wantedVpkPaths,
     extraVpkDirs,
@@ -591,7 +623,7 @@ export function ensureSkyboxAssets({
     dryRun,
   });
 
-  // Check which faces are still missing after VPK recovery
+  // Check which faces are still missing after exact VPK recovery
   const stillMissingFaces = SKYBOX_FACES.filter((face) => {
     const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
     return !existsSync(join(absDir, vmtRel)) && !vpkRes.recovered.some((r) => r.path === vmtRel.toLowerCase());
@@ -607,7 +639,49 @@ export function ensureSkyboxAssets({
     };
   }
 
-  // Synthesize solid fallback skybox faces for missing CS:GO-only skyboxes
+  // Try semantic mapping to a real HD 6-face skybox in local VPKs before falling back to solid color
+  const semantic = classifySemanticSkybox(skyname);
+  if (semantic.category !== "solid") {
+    for (const candidate of semantic.candidates) {
+      const candPaths = SKYBOX_FACES.flatMap((face) => [
+        `materials/skybox/${candidate}${face}.vmt`,
+        `materials/skybox/${candidate}${face}.vtf`,
+      ]);
+      const probe = recoverMissingAssetsFromLocalVpks({
+        missingPaths: candPaths,
+        extraVpkDirs,
+        outAssetDir: absDir,
+        dryRun: true,
+      });
+      const hasAllVtf = SKYBOX_FACES.every((face) =>
+        probe.recovered.some((r) => r.path === `materials/skybox/${candidate}${face}.vtf`)
+      );
+      if (hasAllVtf) {
+        if (!dryRun) {
+          for (const face of stillMissingFaces) {
+            const vmtPath = join(absDir, "materials", "skybox", `${skyname}${face}.vmt`);
+            mkdirSync(dirname(vmtPath), { recursive: true });
+            writeFileSync(
+              vmtPath,
+              `"UnlitGeneric"\n{\n\t"$basetexture" "skybox/${candidate}${face}"\n\t"$nofog" "1"\n\t"$ignorez" "1"\n}\n`,
+              "utf8"
+            );
+          }
+        }
+        return {
+          schema: PORTING_EXTENSIONS_SCHEMA,
+          skyname,
+          status: "SEMANTIC_HD_FALLBACK",
+          semanticCategory: semantic.category,
+          mappedSkybox: candidate,
+          recoveredCount: vpkRes.recoveredCount,
+          synthesizedFaces: stillMissingFaces.length,
+        };
+      }
+    }
+  }
+
+  // Synthesize solid fallback skybox faces for explicitly solid skyboxes or VPK-less environments
   const lower = skyname.toLowerCase();
   const isDark = lower === "black" || lower.includes("black") || lower.includes("night") || lower.includes("dark") || lower.includes("space");
   const rgb = isDark ? [4, 4, 6] : [132, 168, 212];
@@ -724,15 +798,21 @@ export function sealLeakingVmfWithSkyboxShell(vmfText, {
     boxSolid(x0, y1, z0, x1, y1 + t, z1),                 // north
   ].join("\n");
 
-  // Locate closing brace of top-level `world { ... }` block
+  // Locate closing brace of top-level `world { ... }` block (ignoring braces inside quoted values)
   const worldMatch = text.match(/(?:^|\r?\n)world\s*\{/);
   if (!worldMatch) {
     throw new Error("SEAL_VMF_NO_WORLD: Cannot locate world block in VMF");
   }
   let depth = 0;
+  let inQuotes = false;
   let worldCloseIdx = -1;
   for (let i = text.indexOf("{", worldMatch.index); i < text.length; i++) {
     const ch = text[i];
+    if (ch === '"') {
+      if (text[i - 1] !== "\\") inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
     if (ch === "{") depth++;
     else if (ch === "}") {
       depth--;
@@ -752,5 +832,165 @@ export function sealLeakingVmfWithSkyboxShell(vmfText, {
     addedSolids: 6,
     bounds: { x0, x1, y0, y1, z0, z1, wallThickness: t },
     vmfText: outText,
+  };
+}
+
+const NEVER_DETAIL_MAT_RE = /(?:skybox|areaportal|toolshint|toolsskip|occluder|water|lava|slime|invisibleladder|playerclip|toolsclip|trigger)/i;
+
+/**
+ * Demote strictly-interior, small/slender decorative `world` solids into a
+ * `func_detail` entity so `vvis` runs full default-range PortalFlow quickly
+ * without ever needing short-range `-radius_override` sightline truncation.
+ *
+ * Strictly preserves:
+ *   - outer-hull sealing solids (within `outerMargin` of global world AABB)
+ *   - displacement solids (`dispinfo`)
+ *   - skybox, areaportal, hint/skip, occluder, water/lava, ladder, and clip brushes
+ *   - large structural walls/floors/ceilings
+ */
+export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
+  maxCubeDim = 128,
+  slenderMinorDim = 64,
+  slenderMajorDim = 256,
+  outerMargin = 64,
+} = {}) {
+  const text = String(vmfText || "");
+  const worldMatch = text.match(/(?:^|\r?\n)world\s*\{/);
+  if (!worldMatch) {
+    throw new Error("DETAIL_DEMOTE_NO_WORLD: Cannot locate world block in VMF");
+  }
+  const worldOpenIdx = text.indexOf("{", worldMatch.index);
+
+  // Scan top-level children of `world { ... }` (quote-aware) to locate every `solid { ... }` span
+  let depth = 0;
+  let inQuotes = false;
+  let worldCloseIdx = -1;
+  const solidSpans = [];
+  let pendingSolidStart = -1;
+
+  for (let i = worldOpenIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"') {
+      if (text[i - 1] !== "\\") inQuotes = !inQuotes;
+      continue;
+    }
+    if (inQuotes) continue;
+    if (ch === "{") {
+      if (depth === 1) {
+        // Check if keyword immediately preceding `{` is `solid`
+        const prefix = text.slice(Math.max(worldOpenIdx, i - 24), i);
+        const sm = /(?:^|\r?\n)([ \t]*solid)\s*$/.exec(prefix);
+        if (sm) {
+          pendingSolidStart = Math.max(worldOpenIdx, i - 24) + sm.index + (sm[0].startsWith("\r") || sm[0].startsWith("\n") ? (sm[0].startsWith("\r\n") ? 2 : 1) : 0);
+        }
+      }
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 1 && pendingSolidStart >= 0) {
+        let end = i + 1;
+        if (text[end] === "\r" && text[end + 1] === "\n") end += 2;
+        else if (text[end] === "\n") end += 1;
+        solidSpans.push({ start: pendingSolidStart, end });
+        pendingSolidStart = -1;
+      } else if (depth === 0) {
+        worldCloseIdx = i;
+        break;
+      }
+    }
+  }
+  if (worldCloseIdx < 0) {
+    throw new Error("DETAIL_DEMOTE_UNCLOSED_WORLD: Malformed world block in VMF");
+  }
+
+  // Measure each solid's AABB and global world hull
+  let gMinX = Infinity, gMinY = Infinity, gMinZ = Infinity;
+  let gMaxX = -Infinity, gMaxY = -Infinity, gMaxZ = -Infinity;
+  const analyzed = solidSpans.map((sp) => {
+    const raw = text.slice(sp.start, sp.end);
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    const hasDisp = /\bdispinfo\b/i.test(raw);
+    let hasProtectedMat = false;
+    for (const mm of raw.matchAll(/"material"\s+"([^"]+)"/gi)) {
+      if (NEVER_DETAIL_MAT_RE.test(mm[1])) {
+        hasProtectedMat = true;
+        break;
+      }
+    }
+    for (const pm of raw.matchAll(/"plane"\s+"([^"]+)"/gi)) {
+      for (const pt of pm[1].matchAll(/\((-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)/g)) {
+        const x = Number(pt[1]), y = Number(pt[2]), z = Number(pt[3]);
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+    }
+    if (Number.isFinite(minX)) {
+      if (minX < gMinX) gMinX = minX; if (maxX > gMaxX) gMaxX = maxX;
+      if (minY < gMinY) gMinY = minY; if (maxY > gMaxY) gMaxY = maxY;
+      if (minZ < gMinZ) gMinZ = minZ; if (maxZ > gMaxZ) gMaxZ = maxZ;
+    }
+    return { ...sp, raw, minX, minY, minZ, maxX, maxY, maxZ, hasDisp, hasProtectedMat };
+  });
+
+  const demoted = [];
+  for (const s of analyzed) {
+    if (s.hasDisp || s.hasProtectedMat || !Number.isFinite(s.minX)) continue;
+    const touchesOuterHull =
+      s.minX <= gMinX + outerMargin || s.maxX >= gMaxX - outerMargin ||
+      s.minY <= gMinY + outerMargin || s.maxY >= gMaxY - outerMargin ||
+      s.minZ <= gMinZ + outerMargin || s.maxZ >= gMaxZ - outerMargin;
+    if (touchesOuterHull) continue;
+
+    const dims = [s.maxX - s.minX, s.maxY - s.minY, s.maxZ - s.minZ].sort((a, b) => a - b);
+    const isSmallCube = dims[2] <= maxCubeDim;
+    const isSlenderDecor = dims[1] <= slenderMinorDim && dims[2] <= slenderMajorDim;
+    if (isSmallCube || isSlenderDecor) {
+      demoted.push(s);
+    }
+  }
+
+  if (demoted.length === 0) {
+    return {
+      schema: PORTING_EXTENSIONS_SCHEMA,
+      totalWorldSolids: analyzed.length,
+      demotedCount: 0,
+      remainingWorldSolids: analyzed.length,
+      vmfText: text,
+    };
+  }
+
+  // Find max VMF id for the new func_detail entity
+  let maxId = 100000;
+  for (const m of text.matchAll(/"id"\s+"(\d+)"/g)) {
+    const id = Number(m[1]);
+    if (id > maxId) maxId = id;
+  }
+
+  // Remove demoted solids from `world` (reverse order to keep offsets valid)
+  let out = text;
+  for (let i = demoted.length - 1; i >= 0; i--) {
+    out = out.slice(0, demoted[i].start) + out.slice(demoted[i].end);
+  }
+
+  const funcDetailBlock = [
+    `entity`,
+    `{`,
+    `\t"id" "${++maxId}"`,
+    `\t"classname" "func_detail"`,
+    demoted.map((s) => s.raw.trimEnd()).join("\n"),
+    `}`,
+    ``,
+  ].join("\n");
+
+  out = out.trimEnd() + "\n" + funcDetailBlock;
+
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    totalWorldSolids: analyzed.length,
+    demotedCount: demoted.length,
+    remainingWorldSolids: analyzed.length - demoted.length,
+    vmfText: out,
   };
 }

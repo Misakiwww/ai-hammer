@@ -30,7 +30,9 @@ import {
   downgradeAdvancedCsgoVmt,
   discoverLocalSteamVpks,
   ensureSkyboxAssets,
+  classifySemanticSkybox,
   sealLeakingVmfWithSkyboxShell,
+  demoteDecorativeWorldSolidsToFuncDetail,
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
@@ -732,26 +734,37 @@ test("compileMap forwards custom stageTimeouts and maxBuffer to launcher", async
   }
 });
 
-test("ensureSkyboxAssets synthesizes valid 6-face VMT + VTF v7.2 when a CS:GO skybox is missing", () => {
+test("ensureSkyboxAssets handles solid fallback and semantic HD fallback cleanly when a CS:GO skybox is missing", () => {
   const dir = mkdtempSync(join(tmpdir(), "ai-hammer-skybox-"));
   try {
-    const vmf = 'world { "id" "1" "classname" "worldspawn" "skyname" "nonexistent_dark_sky_test" }';
-    const res = ensureSkyboxAssets({ vmfText: vmf, assetDir: dir, extraVpkDirs: [] });
-    assert.equal(res.skyname, "nonexistent_dark_sky_test");
-    assert.equal(res.status, "SYNTHESIZED_FALLBACK");
-    assert.equal(res.synthesizedFaces, 6);
+    // 1. Explicitly solid skybox ("black") synthesizes 6-face VMT + valid VTF v7.2
+    const solidVmf = 'world { "id" "1" "classname" "worldspawn" "skyname" "black" }';
+    const solidRes = ensureSkyboxAssets({ vmfText: solidVmf, assetDir: dir, extraVpkDirs: [] });
+    assert.equal(solidRes.skyname, "black");
+    assert.equal(solidRes.status, "SYNTHESIZED_FALLBACK");
+    assert.equal(solidRes.synthesizedFaces, 6);
     for (const face of ["up", "dn", "lf", "rt", "ft", "bk"]) {
-      assert.equal(existsSync(join(dir, "materials", "skybox", `nonexistent_dark_sky_test${face}.vmt`)), true);
+      assert.equal(existsSync(join(dir, "materials", "skybox", `black${face}.vmt`)), true);
     }
-    const vtfBuf = readFileSync(join(dir, "materials", "skybox", "nonexistent_dark_sky_test_fallback.vtf"));
+    const vtfBuf = readFileSync(join(dir, "materials", "skybox", "black_fallback.vtf"));
     assert.equal(vtfBuf.toString("ascii", 0, 4), "VTF\0");
     assert.equal(vtfBuf.readUInt32LE(4), 7);
     assert.equal(vtfBuf.readUInt32LE(8), 2);
 
     // Calling again is a no-op (ALREADY_PRESENT)
-    const second = ensureSkyboxAssets({ vmfText: vmf, assetDir: dir, extraVpkDirs: [] });
+    const second = ensureSkyboxAssets({ vmfText: solidVmf, assetDir: dir, extraVpkDirs: [] });
     assert.equal(second.status, "ALREADY_PRESENT");
     assert.equal(second.synthesizedFaces, 0);
+
+    // 2. Real missing CS:GO skybox maps semantically to local HD VPK skybox (or falls back in VPK-less CI)
+    const hdVmf = 'world { "id" "1" "classname" "worldspawn" "skyname" "nonexistent_dark_sky_test" }';
+    const hdRes = ensureSkyboxAssets({ vmfText: hdVmf, assetDir: dir, extraVpkDirs: [] });
+    assert.equal(hdRes.skyname, "nonexistent_dark_sky_test");
+    assert.ok(hdRes.status === "SEMANTIC_HD_FALLBACK" || hdRes.status === "SYNTHESIZED_FALLBACK");
+    assert.equal(hdRes.synthesizedFaces, 6);
+    for (const face of ["up", "dn", "lf", "rt", "ft", "bk"]) {
+      assert.equal(existsSync(join(dir, "materials", "skybox", `nonexistent_dark_sky_test${face}.vmt`)), true);
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -891,4 +904,62 @@ test("discoverMinigameComponents groups anonymous buttons and cuts global bus no
   assert.equal(spin.counts.hurts, 1);
   assert.equal(door.counts.anonymousButtons, 1);
   assert.equal(door.counts.doors, 1);
+});
+
+test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal, and decorative func_detail demotion", () => {
+  // 1. Semantic skybox classifier distinguishes solid/night/sunset/desert/overcast/day
+  assert.equal(classifySemanticSkybox("black").category, "solid");
+  assert.equal(classifySemanticSkybox("nukeblank").category, "solid");
+  assert.equal(classifySemanticSkybox("sky_csgo_night02").category, "night");
+  assert.equal(classifySemanticSkybox("sky_cs15_sunset01").category, "sunset");
+  assert.equal(classifySemanticSkybox("sky_mirage_dust_hdr").category, "desert");
+  assert.equal(classifySemanticSkybox("cs_baggage_skybox_").category, "overcast");
+  assert.equal(classifySemanticSkybox("vertigoblue_hdr").category, "day");
+
+  // 2. sealLeakingVmfWithSkyboxShell ignores `{` / `}` inside quoted keyvalues
+  const quotedBraceVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world',
+    '{',
+    '\t"id" "1"',
+    '\t"classname" "worldspawn"',
+    '\t"comment" "has { unbalanced brace inside quotes"',
+    '}',
+    'entity { "id" "2" "classname" "info_player_start" "origin" "0 0 64" }',
+  ].join("\n");
+  const sealed = sealLeakingVmfWithSkyboxShell(quotedBraceVmf, { padding: 64, wallThickness: 32 });
+  assert.equal(sealed.addedSolids, 6);
+  assert.ok(sealed.vmfText.includes("TOOLS/TOOLSSKYBOX"));
+
+  // 3. demoteDecorativeWorldSolidsToFuncDetail demotes strictly-interior small blocks, keeps outer hull & skybox
+  const makeBox = (id, ax, ay, az, bx, by, bz, mat) => [
+    '\tsolid',
+    '\t{',
+    `\t\t"id" "${id}"`,
+    `\t\tside { "id" "${id}1" "plane" "(${ax} ${by} ${bz}) (${bx} ${by} ${bz}) (${bx} ${ay} ${bz})" "material" "${mat}" }`,
+    `\t\tside { "id" "${id}2" "plane" "(${ax} ${ay} ${az}) (${bx} ${ay} ${az}) (${bx} ${by} ${az})" "material" "${mat}" }`,
+    '\t}',
+  ].join("\n");
+
+  const vmfWithDecor = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world',
+    '{',
+    '\t"id" "1"',
+    '\t"classname" "worldspawn"',
+    makeBox(10, -1024, -1024, 0, 1024, 1024, 32, "CONCRETE/FLOOR01"),         // outer floor (must stay world)
+    makeBox(20, -1024, -1024, 512, 1024, 1024, 544, "TOOLS/TOOLSSKYBOX"),     // skybox ceiling (must stay world)
+    makeBox(30, -32, -32, 128, 32, 32, 192, "WOOD/PLANK01"),                  // interior 64u cube (demote!)
+    makeBox(40, 200, 200, 128, 232, 232, 320, "WOOD/POST01"),                 // interior slender pillar (demote!)
+    makeBox(50, -32, -32, 128, 32, 32, 192, "NATURE/WATER_01"),               // interior water (must stay world!)
+    '}',
+  ].join("\n");
+
+  const dem = demoteDecorativeWorldSolidsToFuncDetail(vmfWithDecor);
+  assert.equal(dem.totalWorldSolids, 5);
+  assert.equal(dem.demotedCount, 2);
+  assert.equal(dem.remainingWorldSolids, 3);
+  assert.ok(dem.vmfText.includes('"classname" "func_detail"'));
+  assert.ok(dem.vmfText.includes("WOOD/PLANK01"));
+  assert.ok(dem.vmfText.includes("WOOD/POST01"));
 });
