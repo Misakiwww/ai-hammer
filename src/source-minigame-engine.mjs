@@ -1140,10 +1140,25 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
     return null;
   };
 
+  const ACTIVATE_INPUT_RE = /^(?:start|enable|open|toggle|trigger|setspeed|startforward|startbackward|pickrandom|unlock|press)$/i;
+  const STOP_INPUT_RE = /^(?:stop|disable|close|lock|kill)$/i;
+  const scoreButtonAsStart = (btn) => {
+    let score = 0;
+    for (const io of btn.io || []) {
+      const inp = String(io.input || "").trim();
+      if (ACTIVATE_INPUT_RE.test(inp)) score += 3;
+      else if (STOP_INPUT_RE.test(inp)) score -= 2;
+    }
+    return score;
+  };
+
   for (const comp of discovery.components) {
     if (scenarios.length >= maxScenarios) break;
-    const primaryBtn = comp.buttons.find((b) => btnSelector(b));
-    const resetBtn = comp.buttons.length >= 2 ? comp.buttons.find((b) => b !== primaryBtn && btnSelector(b)) : null;
+    const validBtns = comp.buttons.filter((b) => btnSelector(b));
+    if (!validBtns.length) continue;
+    const rankedBtns = [...validBtns].sort((a, b) => scoreButtonAsStart(b) - scoreButtonAsStart(a));
+    const primaryBtn = rankedBtns[0];
+    const resetBtn = rankedBtns.length >= 2 ? rankedBtns[rankedBtns.length - 1] : null;
 
     if (comp.archetype === "SPINNING_HAZARD" && primaryBtn && (comp.motors.length > 0 || comp.hurts.length > 0)) {
       const sel = btnSelector(primaryBtn);
