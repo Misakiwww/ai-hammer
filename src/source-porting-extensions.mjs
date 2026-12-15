@@ -849,11 +849,13 @@ const NEVER_DETAIL_MAT_RE = /(?:skybox|areaportal|toolshint|toolsskip|occluder|w
  *   - large structural walls/floors/ceilings
  */
 export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
-  maxCubeDim = 32,
-  slenderMinorDim = 16,
-  slenderMajorDim = 128,
+  maxCubeDim = 64,
+  slenderMinorDim = 32,
+  slenderMajorDim = 192,
   outerMargin = 64,
+  excludeSolidIds = [],
 } = {}) {
+  const excludeSet = new Set((excludeSolidIds || []).map((id) => String(id)));
   const text = String(vmfText || "");
   const worldMatch = text.match(/(?:^|\r?\n)world\s*\{/);
   if (!worldMatch) {
@@ -908,6 +910,8 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
   let gMaxX = -Infinity, gMaxY = -Infinity, gMaxZ = -Infinity;
   const analyzed = solidSpans.map((sp) => {
     const raw = text.slice(sp.start, sp.end);
+    const idMatch = raw.match(/"id"\s+"(\d+)"/);
+    const solidId = idMatch ? idMatch[1] : "";
     let minX = Infinity, minY = Infinity, minZ = Infinity;
     let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
     const hasDisp = /\bdispinfo\b/i.test(raw);
@@ -931,12 +935,13 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
       if (minY < gMinY) gMinY = minY; if (maxY > gMaxY) gMaxY = maxY;
       if (minZ < gMinZ) gMinZ = minZ; if (maxZ > gMaxZ) gMaxZ = maxZ;
     }
-    return { ...sp, raw, minX, minY, minZ, maxX, maxY, maxZ, hasDisp, hasProtectedMat };
+    return { ...sp, solidId, raw, minX, minY, minZ, maxX, maxY, maxZ, hasDisp, hasProtectedMat };
   });
 
   const demoted = [];
   for (const s of analyzed) {
     if (s.hasDisp || s.hasProtectedMat || !Number.isFinite(s.minX)) continue;
+    if (s.solidId && excludeSet.has(s.solidId)) continue;
     const touchesOuterHull =
       s.minX <= gMinX + outerMargin || s.maxX >= gMaxX - outerMargin ||
       s.minY <= gMinY + outerMargin || s.maxY >= gMaxY - outerMargin ||
@@ -956,6 +961,7 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
       schema: PORTING_EXTENSIONS_SCHEMA,
       totalWorldSolids: analyzed.length,
       demotedCount: 0,
+      demotedSolidIds: [],
       remainingWorldSolids: analyzed.length,
       vmfText: text,
     };
@@ -990,7 +996,83 @@ export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
     schema: PORTING_EXTENSIONS_SCHEMA,
     totalWorldSolids: analyzed.length,
     demotedCount: demoted.length,
+    demotedSolidIds: demoted.map((s) => s.solidId).filter(Boolean),
     remainingWorldSolids: analyzed.length - demoted.length,
     vmfText: out,
   };
+}
+
+function segmentIntersectsAabb(ax, ay, az, bx, by, bz, minX, minY, minZ, maxX, maxY, maxZ) {
+  let tmin = 0;
+  let tmax = 1;
+  const axes = [
+    [ax, bx - ax, minX, maxX],
+    [ay, by - ay, minY, maxY],
+    [az, bz - az, minZ, maxZ],
+  ];
+  for (const [p0, d, lo, hi] of axes) {
+    if (Math.abs(d) < 1e-8) {
+      if (p0 < lo || p0 > hi) return false;
+    } else {
+      let t1 = (lo - p0) / d;
+      let t2 = (hi - p0) / d;
+      if (t1 > t2) { const tmp = t1; t1 = t2; t2 = tmp; }
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Given a VMF and a VBSP `.lin` leak pointfile, locate candidate solid IDs whose
+ * AABB (expanded by `radius`) intersects any leak polyline segment.
+ * Used for pointfile-guided self-healing `func_detail` demotion.
+ */
+export function findSolidIdsNearPointfile(vmfText, pointfileText, {
+  candidateSolidIds = null,
+  radius = 24,
+} = {}) {
+  const pts = [];
+  for (const line of String(pointfileText || "").split(/\r?\n/)) {
+    const m = line.trim().match(/^(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)$/);
+    if (m) pts.push([Number(m[1]), Number(m[2]), Number(m[3])]);
+  }
+  if (pts.length < 2) return [];
+  const candSet = candidateSolidIds ? new Set(candidateSolidIds.map(String)) : null;
+
+  const hits = [];
+  const text = String(vmfText || "");
+  const solidRe = /\bsolid\s*\{([\s\S]*?)\n\t\}/g;
+  let sm;
+  while ((sm = solidRe.exec(text)) !== null) {
+    const body = sm[1];
+    const idm = body.match(/"id"\s+"(\d+)"/);
+    const sid = idm ? idm[1] : "";
+    if (!sid || (candSet && !candSet.has(sid))) continue;
+    let minX = Infinity, minY = Infinity, minZ = Infinity;
+    let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const pm of body.matchAll(/"plane"\s+"([^"]+)"/g)) {
+      for (const pt of pm[1].matchAll(/\((-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)/g)) {
+        const x = Number(pt[1]), y = Number(pt[2]), z = Number(pt[3]);
+        if (x < minX) minX = x; if (x > maxX) maxX = x;
+        if (y < minY) minY = y; if (y > maxY) maxY = y;
+        if (z < minZ) minZ = z; if (z > maxZ) maxZ = z;
+      }
+    }
+    if (!Number.isFinite(minX)) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1];
+      if (segmentIntersectsAabb(
+        a[0], a[1], a[2], b[0], b[1], b[2],
+        minX - radius, minY - radius, minZ - radius,
+        maxX + radius, maxY + radius, maxZ + radius
+      )) {
+        hits.push(sid);
+        break;
+      }
+    }
+  }
+  return hits;
 }
