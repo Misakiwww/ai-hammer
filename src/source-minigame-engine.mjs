@@ -1124,3 +1124,124 @@ export function discoverMinigameComponents(vmfInput) {
     components,
   };
 }
+
+/**
+ * Automatically generate deterministic, replayable `gmod-testkit` end-to-end
+ * (`start -> trigger/assert -> reset`) JSON scenarios for core minigame components
+ * discovered by `discoverMinigameComponents(vmfInput)` — zero map-name hardcoding.
+ */
+export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxScenarios = 16 } = {}) {
+  const discovery = discoverMinigameComponents(vmfInput);
+  const scenarios = [];
+
+  const btnSelector = (btn) => {
+    if (btn.targetname) return { name: btn.targetname };
+    if (btn.origin) return { near: { x: btn.origin.x, y: btn.origin.y, z: btn.origin.z, radius: 48 } };
+    return null;
+  };
+
+  for (const comp of discovery.components) {
+    if (scenarios.length >= maxScenarios) break;
+    const primaryBtn = comp.buttons.find((b) => btnSelector(b));
+    const resetBtn = comp.buttons.length >= 2 ? comp.buttons.find((b) => b !== primaryBtn && btnSelector(b)) : null;
+
+    if (comp.archetype === "SPINNING_HAZARD" && primaryBtn && (comp.motors.length > 0 || comp.hurts.length > 0)) {
+      const sel = btnSelector(primaryBtn);
+      const motor = comp.motors.find((m) => m.targetname);
+      const hurt = comp.hurts.find((h) => h.origin);
+      const steps = [
+        { op: "convar", name: "sbox_godmode", value: "0" },
+        { op: "convar", name: "bot_zombie", value: "1" },
+        { op: "bots_ensure", count: 1 },
+        { op: "wait", ms: 400 },
+      ];
+      if (motor) steps.push({ op: "snapshot_ent", id: "motor_before", name: motor.targetname });
+      if (hurt) {
+        steps.push({ op: "spawn", bot_index: 1 });
+        steps.push({ op: "wait", ms: 160 });
+        steps.push({ op: "snapshot_player", id: "bot_before", bot_index: 1 });
+        steps.push({ op: "set_pos", bot_index: 1, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z });
+      }
+      steps.push({ op: "ent_use", ...sel });
+      steps.push({ op: "wait", ms: 700 });
+      if (motor) steps.push({ op: "assert_ent_changed", before: "motor_before", name: motor.targetname });
+      if (hurt) steps.push({ op: "assert_player_damaged", before: "bot_before", bot_index: 1 });
+      if (resetBtn) {
+        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ op: "wait", ms: 300 });
+      }
+      scenarios.push({
+        schema: "ai-hammer-e2e-scenario-v1",
+        id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        map: mapName,
+        componentId: comp.componentId,
+        archetype: comp.archetype,
+        label: comp.label,
+        steps,
+      });
+    } else if (comp.archetype === "HAZARD_ARENA" && primaryBtn && comp.hurts.some((h) => h.origin)) {
+      const sel = btnSelector(primaryBtn);
+      const hurt = comp.hurts.find((h) => h.origin);
+      const steps = [
+        { op: "convar", name: "sbox_godmode", value: "0" },
+        { op: "convar", name: "bot_zombie", value: "1" },
+        { op: "bots_ensure", count: 1 },
+        { op: "wait", ms: 400 },
+        { op: "spawn", bot_index: 1 },
+        { op: "wait", ms: 160 },
+        { op: "snapshot_player", id: "bot_before", bot_index: 1 },
+        { op: "set_pos", bot_index: 1, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z },
+        { op: "ent_use", ...sel },
+        { op: "wait", ms: 700 },
+        { op: "assert_player_damaged", before: "bot_before", bot_index: 1 },
+      ];
+      if (resetBtn) {
+        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ op: "wait", ms: 300 });
+      }
+      scenarios.push({
+        schema: "ai-hammer-e2e-scenario-v1",
+        id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        map: mapName,
+        componentId: comp.componentId,
+        archetype: comp.archetype,
+        label: comp.label,
+        steps,
+      });
+    } else if (
+      (comp.archetype === "DOOR_OR_GATE_CTRL" || comp.archetype === "ROULETTE_OR_SPINNER" || comp.archetype === "COURSE_OR_OBSTACLE") &&
+      primaryBtn &&
+      (comp.doors.some((d) => d.targetname) || comp.motors.some((m) => m.targetname))
+    ) {
+      const sel = btnSelector(primaryBtn);
+      const target = comp.motors.find((m) => m.targetname) || comp.doors.find((d) => d.targetname);
+      const steps = [
+        { op: "snapshot_ent", id: "tgt_before", name: target.targetname },
+        { op: "ent_use", ...sel },
+        { op: "wait", ms: 500 },
+        { op: "assert_ent_changed", before: "tgt_before", name: target.targetname },
+      ];
+      if (resetBtn) {
+        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ op: "wait", ms: 300 });
+      }
+      scenarios.push({
+        schema: "ai-hammer-e2e-scenario-v1",
+        id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        map: mapName,
+        componentId: comp.componentId,
+        archetype: comp.archetype,
+        label: comp.label,
+        steps,
+      });
+    }
+  }
+
+  return {
+    schema: "source1-minigame-e2e-suite-v1",
+    mapName,
+    componentCount: discovery.componentCount,
+    scenarioCount: scenarios.length,
+    scenarios,
+  };
+}

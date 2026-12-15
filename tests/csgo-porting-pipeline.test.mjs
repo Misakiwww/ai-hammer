@@ -38,7 +38,14 @@ import {
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
 import { VmfError } from "../src/vmf-lossless.mjs";
-import { analyzeMapMechanisms, discoverMinigameComponents, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
+import { analyzeMapMechanisms, discoverMinigameComponents, generateArchetypeE2eScenarios, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
+import {
+  extractVmfEntityTexts,
+  applyVmfEntityTranslations,
+  discoverSignVtfCandidates,
+  buildVtf74FromRgba,
+} from "../src/source-map-localization.mjs";
+import { recompressUncompressedVtfToDxt } from "../src/asset-vmt-vtf-lod.mjs";
 
 function buildSyntheticV21BspWithSprp({ modelName = "models/props/cs_office/crate.mdl", materialName = "CONCRETE/WALL01", brushContents = 1 } = {}) {
   // Minimal valid v21 BSP with 1 worldspawn entity, 1 CS:GO weapon, 1 sprp v11 static prop
@@ -973,4 +980,61 @@ test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal,
   const healed = demoteDecorativeWorldSolidsToFuncDetail(vmfWithDecor, { excludeSolidIds: leakHits });
   assert.equal(healed.demotedCount, 1);
   assert.deepEqual(healed.demotedSolidIds, ["40"]);
+});
+
+test("W3/W4: dual-layer localization (entity text + VTF 7.4 sign builder) and archetype E2E scenario generation", () => {
+  // 1. Entity text extraction & lossless translation (game_text + io_say)
+  const vmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    'entity { "id" "10" "classname" "game_text" "targetname" "hud1" "message" "Death Crate Rules" }',
+    'entity { "id" "11" "classname" "logic_relay" "targetname" "r1" connections { "OnTrigger" "cmd,Command,say Level 1,0,-1" } }',
+    'entity { "id" "20" "classname" "func_button" "origin" "100 100 64" connections { "OnPressed" "spin1,Start,,0,-1" "OnPressed" "hurt1,Enable,,0,-1" } }',
+    'entity { "id" "21" "classname" "func_rotating" "targetname" "spin1" "origin" "200 100 64" }',
+    'entity { "id" "22" "classname" "trigger_hurt" "targetname" "hurt1" "damage" "60" "startdisabled" "1" "origin" "200 100 64" }',
+  ].join("\n");
+
+  const ex = extractVmfEntityTexts(vmf);
+  assert.equal(ex.count, 2);
+  assert.deepEqual(ex.uniqueTexts.sort(), ["Death Crate Rules", "Level 1"]);
+
+  const tr = applyVmfEntityTranslations(vmf, {
+    "Death Crate Rules": "死亡木箱规则",
+    "Level 1": "第 1 关",
+  });
+  assert.equal(tr.replacedCount, 2);
+  assert.ok(tr.vmfText.includes('"message" "死亡木箱规则"'));
+  assert.ok(tr.vmfText.includes("cmd,Command,say 第 1 关,0,-1"));
+
+  // 2. VTF 7.4 RGBA8888 builder + DXT1 recompression + sign discovery
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-loc-"));
+  try {
+    const rgba = Buffer.alloc(64 * 64 * 4, 200);
+    const vtf74 = buildVtf74FromRgba(rgba, 64, 64, { generateMipmaps: true });
+    assert.equal(vtf74.toString("ascii", 0, 4), "VTF\0");
+    assert.equal(vtf74.readUInt32LE(4), 7);
+    assert.equal(vtf74.readUInt32LE(8), 4);
+    assert.equal(vtf74.readUInt8(56), 7); // 64..1 = 7 mip levels
+    const dxt = recompressUncompressedVtfToDxt(vtf74, { targetFormat: "DXT1" });
+    assert.equal(dxt.changed, true);
+    assert.ok(Buffer.isBuffer(dxt.buffer) && dxt.buffer.length > 80);
+
+    const signDir = join(dir, "materials", "custom", "signs");
+    mkdirSync(signDir, { recursive: true });
+    writeFileSync(join(signDir, "death_crate.vtf"), dxt.buffer);
+    const found = discoverSignVtfCandidates(dir);
+    assert.equal(found.candidateCount, 1);
+    assert.equal(found.candidates[0].width, 64);
+    assert.match(found.candidates[0].version, /^7\.[234]$/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  // 3. Auto E2E scenario generation from graph topology (zero map hardcoding)
+  const suite = generateArchetypeE2eScenarios(vmf, { mapName: "test_map" });
+  assert.equal(suite.schema, "source1-minigame-e2e-suite-v1");
+  assert.equal(suite.scenarioCount, 1);
+  assert.equal(suite.scenarios[0].archetype, "SPINNING_HAZARD");
+  assert.ok(suite.scenarios[0].steps.some((s) => s.op === "ent_use" && s.near));
+  assert.ok(suite.scenarios[0].steps.some((s) => s.op === "assert_player_damaged"));
 });
