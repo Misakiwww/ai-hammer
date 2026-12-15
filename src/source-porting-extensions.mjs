@@ -849,9 +849,9 @@ const NEVER_DETAIL_MAT_RE = /(?:skybox|areaportal|toolshint|toolsskip|occluder|w
  *   - large structural walls/floors/ceilings
  */
 export function demoteDecorativeWorldSolidsToFuncDetail(vmfText, {
-  maxCubeDim = 128,
-  slenderMinorDim = 64,
-  slenderMajorDim = 256,
+  maxCubeDim = 32,
+  slenderMinorDim = 16,
+  slenderMajorDim = 128,
   outerMargin = 64,
 } = {}) {
   const text = String(vmfText || "");

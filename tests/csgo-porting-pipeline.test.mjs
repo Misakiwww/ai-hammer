@@ -949,16 +949,17 @@ test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal,
     '\t"classname" "worldspawn"',
     makeBox(10, -1024, -1024, 0, 1024, 1024, 32, "CONCRETE/FLOOR01"),         // outer floor (must stay world)
     makeBox(20, -1024, -1024, 512, 1024, 1024, 544, "TOOLS/TOOLSSKYBOX"),     // skybox ceiling (must stay world)
-    makeBox(30, -32, -32, 128, 32, 32, 192, "WOOD/PLANK01"),                  // interior 64u cube (demote!)
-    makeBox(40, 200, 200, 128, 232, 232, 320, "WOOD/POST01"),                 // interior slender pillar (demote!)
-    makeBox(50, -32, -32, 128, 32, 32, 192, "NATURE/WATER_01"),               // interior water (must stay world!)
+    makeBox(30, -16, -16, 128, 16, 16, 160, "WOOD/PLANK01"),                  // interior 32u cube (demote!)
+    makeBox(40, 200, 200, 128, 216, 216, 240, "WOOD/POST01"),                 // interior slender 16x16x112 post (demote!)
+    makeBox(45, 300, 300, 128, 364, 364, 192, "BRICK/WALL64"),                // 64u structural block (must stay world!)
+    makeBox(50, -16, -16, 128, 16, 16, 160, "NATURE/WATER_01"),               // interior water (must stay world!)
     '}',
   ].join("\n");
 
   const dem = demoteDecorativeWorldSolidsToFuncDetail(vmfWithDecor);
-  assert.equal(dem.totalWorldSolids, 5);
+  assert.equal(dem.totalWorldSolids, 6);
   assert.equal(dem.demotedCount, 2);
-  assert.equal(dem.remainingWorldSolids, 3);
+  assert.equal(dem.remainingWorldSolids, 4);
   assert.ok(dem.vmfText.includes('"classname" "func_detail"'));
   assert.ok(dem.vmfText.includes("WOOD/PLANK01"));
   assert.ok(dem.vmfText.includes("WOOD/POST01"));
