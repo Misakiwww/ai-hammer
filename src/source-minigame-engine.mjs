@@ -1150,29 +1150,30 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
       const motor = comp.motors.find((m) => m.targetname);
       const hurt = comp.hurts.find((h) => h.origin);
       const steps = [
-        { op: "convar", name: "sbox_godmode", value: "0" },
-        { op: "convar", name: "bot_zombie", value: "1" },
-        { op: "bots_ensure", count: 1 },
-        { op: "wait", ms: 400 },
+        { action: "convar", name: "sbox_godmode", value: "0" },
+        { action: "convar", name: "bot_zombie", value: "1" },
+        { action: "bots_ensure", count: 1 },
+        { action: "wait", ms: 400 },
       ];
-      if (motor) steps.push({ op: "snapshot_ent", id: "motor_before", name: motor.targetname });
+      if (motor) steps.push({ action: "snapshot_ent", saveAs: "motor_before", name: motor.targetname });
       if (hurt) {
-        steps.push({ op: "spawn", bot_index: 1 });
-        steps.push({ op: "wait", ms: 160 });
-        steps.push({ op: "snapshot_player", id: "bot_before", bot_index: 1 });
-        steps.push({ op: "set_pos", bot_index: 1, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z });
+        steps.push({ action: "spawn", target: { bot_index: 1 } });
+        steps.push({ action: "wait", ms: 160 });
+        steps.push({ action: "snapshot_player", saveAs: "bot_before", target: { bot_index: 1 } });
+        steps.push({ action: "set_pos", target: { bot_index: 1 }, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z });
       }
-      steps.push({ op: "ent_use", ...sel });
-      steps.push({ op: "wait", ms: 700 });
-      if (motor) steps.push({ op: "assert_ent_changed", before: "motor_before", name: motor.targetname });
-      if (hurt) steps.push({ op: "assert_player_damaged", before: "bot_before", bot_index: 1 });
+      steps.push({ action: "ent_use", ...sel });
+      steps.push({ action: "wait", ms: 700 });
+      if (motor) steps.push({ action: "assert_ent_changed", fromSnapshot: "motor_before" });
+      else if (hurt) steps.push({ action: "assert_player_damaged", fromSnapshot: "bot_before", target: { bot_index: 1 } });
       if (resetBtn) {
-        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
-        steps.push({ op: "wait", ms: 300 });
+        steps.push({ action: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ action: "wait", ms: 300 });
       }
       scenarios.push({
         schema: "ai-hammer-e2e-scenario-v1",
         id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        name: `${comp.label} (${comp.archetype})`,
         map: mapName,
         componentId: comp.componentId,
         archetype: comp.archetype,
@@ -1183,25 +1184,26 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
       const sel = btnSelector(primaryBtn);
       const hurt = comp.hurts.find((h) => h.origin);
       const steps = [
-        { op: "convar", name: "sbox_godmode", value: "0" },
-        { op: "convar", name: "bot_zombie", value: "1" },
-        { op: "bots_ensure", count: 1 },
-        { op: "wait", ms: 400 },
-        { op: "spawn", bot_index: 1 },
-        { op: "wait", ms: 160 },
-        { op: "snapshot_player", id: "bot_before", bot_index: 1 },
-        { op: "set_pos", bot_index: 1, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z },
-        { op: "ent_use", ...sel },
-        { op: "wait", ms: 700 },
-        { op: "assert_player_damaged", before: "bot_before", bot_index: 1 },
+        { action: "convar", name: "sbox_godmode", value: "0" },
+        { action: "convar", name: "bot_zombie", value: "1" },
+        { action: "bots_ensure", count: 1 },
+        { action: "wait", ms: 400 },
+        { action: "spawn", target: { bot_index: 1 } },
+        { action: "wait", ms: 160 },
+        { action: "snapshot_player", saveAs: "bot_before", target: { bot_index: 1 } },
+        { action: "set_pos", target: { bot_index: 1 }, x: hurt.origin.x, y: hurt.origin.y, z: hurt.origin.z },
+        { action: "ent_use", ...sel },
+        { action: "wait", ms: 700 },
+        { action: "assert_player_damaged", fromSnapshot: "bot_before", target: { bot_index: 1 } },
       ];
       if (resetBtn) {
-        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
-        steps.push({ op: "wait", ms: 300 });
+        steps.push({ action: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ action: "wait", ms: 300 });
       }
       scenarios.push({
         schema: "ai-hammer-e2e-scenario-v1",
         id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        name: `${comp.label} (${comp.archetype})`,
         map: mapName,
         componentId: comp.componentId,
         archetype: comp.archetype,
@@ -1216,18 +1218,19 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
       const sel = btnSelector(primaryBtn);
       const target = comp.motors.find((m) => m.targetname) || comp.doors.find((d) => d.targetname);
       const steps = [
-        { op: "snapshot_ent", id: "tgt_before", name: target.targetname },
-        { op: "ent_use", ...sel },
-        { op: "wait", ms: 500 },
-        { op: "assert_ent_changed", before: "tgt_before", name: target.targetname },
+        { action: "snapshot_ent", saveAs: "tgt_before", name: target.targetname },
+        { action: "ent_use", ...sel },
+        { action: "wait", ms: 500 },
+        { action: "assert_ent_changed", fromSnapshot: "tgt_before" },
       ];
       if (resetBtn) {
-        steps.push({ op: "ent_use", ...btnSelector(resetBtn) });
-        steps.push({ op: "wait", ms: 300 });
+        steps.push({ action: "ent_use", ...btnSelector(resetBtn) });
+        steps.push({ action: "wait", ms: 300 });
       }
       scenarios.push({
         schema: "ai-hammer-e2e-scenario-v1",
         id: `${comp.componentId}_${comp.archetype.toLowerCase()}`,
+        name: `${comp.label} (${comp.archetype})`,
         map: mapName,
         componentId: comp.componentId,
         archetype: comp.archetype,

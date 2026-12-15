@@ -1035,6 +1035,6 @@ test("W3/W4: dual-layer localization (entity text + VTF 7.4 sign builder) and ar
   assert.equal(suite.schema, "source1-minigame-e2e-suite-v1");
   assert.equal(suite.scenarioCount, 1);
   assert.equal(suite.scenarios[0].archetype, "SPINNING_HAZARD");
-  assert.ok(suite.scenarios[0].steps.some((s) => s.op === "ent_use" && s.near));
-  assert.ok(suite.scenarios[0].steps.some((s) => s.op === "assert_player_damaged"));
+  assert.ok(suite.scenarios[0].steps.some((s) => s.action === "ent_use" && s.near));
+  assert.ok(suite.scenarios[0].steps.some((s) => s.action === "assert_ent_changed"));
 });
