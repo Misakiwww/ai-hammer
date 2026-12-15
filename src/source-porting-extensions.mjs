@@ -393,7 +393,7 @@ export function discoverLocalSteamVpks(extraDirs = []) {
   for (const drive of ["C:", "D:", "E:", "F:"]) {
     const common = `${drive}\\SteamLibrary\\steamapps\\common`;
     if (!existsSync(common)) continue;
-    for (const game of ["Counter-Strike Global Offensive", "Counter-Strike Source", "GarrysMod", "Half-Life 2"]) {
+    for (const game of ["csgo legacy", "Counter-Strike Global Offensive", "Counter-Strike Source", "GarrysMod", "Half-Life 2"]) {
       const gDir = join(common, game);
       if (existsSync(gDir)) candidates.push(gDir);
     }
@@ -1081,4 +1081,157 @@ export function findSolidIdsNearPointfile(vmfText, pointfileText, {
     }
   }
   return hits;
+}
+
+const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture)"?\s+"?([^"\s{}]+)"?/gim;
+const VMT_INCLUDE_KEY_RE = /^\s*"?(?:include|\$fallbackmaterial|\$bottommaterial)"?\s+"?([^"\s{}]+)"?/gim;
+
+function listVpkEntrySet(dirVpkPath) {
+  const entries = new Set();
+  const buf = readFileSync(dirVpkPath);
+  if (buf.length < 12 || buf.readUInt32LE(0) !== 0x55aa1234) return entries;
+  const ver = buf.readUInt32LE(4);
+  const treeSize = buf.readUInt32LE(8);
+  const headerSize = ver === 1 ? 12 : ver === 2 ? 28 : 0;
+  if (!headerSize || headerSize + treeSize > buf.length) return entries;
+  let pos = headerSize;
+  const treeEnd = headerSize + treeSize;
+  while (pos < treeEnd) {
+    const extR = readCString(buf, pos);
+    pos = extR.next;
+    if (!extR.str) break;
+    const ext = extR.str.trim();
+    while (pos < treeEnd) {
+      const dirR = readCString(buf, pos);
+      pos = dirR.next;
+      if (!dirR.str) break;
+      const dir = dirR.str.trim();
+      while (pos < treeEnd) {
+        const fileR = readCString(buf, pos);
+        pos = fileR.next;
+        if (!fileR.str) break;
+        if (pos + 18 > treeEnd) break;
+        const preloadBytes = buf.readUInt16LE(pos + 4);
+        pos += 18 + preloadBytes;
+        const rel = (dir && dir !== " " ? `${dir}/` : "") + fileR.str + (ext && ext !== " " ? `.${ext}` : "");
+        entries.add(rel.replaceAll("\\", "/").toLowerCase());
+      }
+    }
+  }
+  return entries;
+}
+
+function extractVmtReferencedAssets(vmtText) {
+  const vmts = [];
+  const vtfs = [];
+  const text = String(vmtText || "");
+  for (const m of text.matchAll(VMT_TEX_KEY_RE)) {
+    const raw = m[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vtf$/i, "").toLowerCase();
+    if (raw && !raw.startsWith("_rt_") && raw !== "env_cubemap") vtfs.push(`materials/${raw}.vtf`);
+  }
+  for (const m of text.matchAll(VMT_INCLUDE_KEY_RE)) {
+    const raw = m[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vmt$/i, "").toLowerCase();
+    if (raw) vmts.push(`materials/${raw}.vmt`);
+  }
+  return { vmts, vtfs };
+}
+
+/**
+ * Audit every non-tool material referenced by a VMF against `assetDir` and the
+ * target game's VPKs (GMod/HL2/CS:S), then recursively extract any missing
+ * CS:GO stock `.vmt` and referenced `.vtf` textures from local source VPKs
+ * (e.g. `csgo legacy/csgo/pak01_dir.vpk`) so no purple-black checkerboards ship.
+ */
+export function auditAndRecoverMissingMapMaterials({
+  vmfText = "",
+  assetDir,
+  targetVpks = null,
+  sourceVpks = null,
+  extraVpkDirs = [],
+  dryRun = false,
+} = {}) {
+  const allVpks = discoverLocalSteamVpks(extraVpkDirs);
+  const tgtVpks = targetVpks ?? allVpks.filter((p) => /garrysmod|half-life 2|counter-strike source/i.test(p));
+  const srcVpks = sourceVpks ?? allVpks.filter((p) => /csgo legacy|counter-strike global offensive|counter-strike source/i.test(p));
+
+  const targetEntries = new Set();
+  for (const vp of tgtVpks) {
+    if (!existsSync(vp)) continue;
+    try {
+      for (const k of listVpkEntrySet(vp)) targetEntries.add(k);
+    } catch { /* ignore unreadable vpk */ }
+  }
+
+  const mats = new Set();
+  for (const m of String(vmfText || "").matchAll(/"material"\s+"([^"]+)"/gi)) {
+    const mat = m[1].trim().replaceAll("\\", "/").toLowerCase();
+    if (!mat || /^\d+$/.test(mat) || mat.startsWith("tools/")) continue;
+    mats.add(mat);
+  }
+
+  const hasInAssetOrTarget = (rel) => {
+    const norm = rel.replaceAll("\\", "/").toLowerCase();
+    return (assetDir && existsSync(join(assetDir, norm))) || targetEntries.has(norm);
+  };
+
+  const missingVmts = new Set();
+  for (const mat of mats) {
+    const rel = `materials/${mat}.vmt`;
+    if (!hasInAssetOrTarget(rel)) missingVmts.add(rel);
+  }
+  const missingBefore = [...missingVmts].sort();
+  const recoveredFiles = [];
+  const recoveredMaterials = new Set();
+  const visitedVmts = new Set();
+
+  let frontierVmts = new Set(missingVmts);
+  for (let depth = 0; depth < 4 && frontierVmts.size > 0; depth++) {
+    const wantVmts = new Set([...frontierVmts].filter((v) => !visitedVmts.has(v) && !hasInAssetOrTarget(v)));
+    if (wantVmts.size === 0) break;
+    for (const v of wantVmts) visitedVmts.add(v);
+
+    const extractedNow = [];
+    for (const vp of srcVpks) {
+      if (wantVmts.size === 0 || !existsSync(vp)) break;
+      try {
+        extractedNow.push(...extractPathsFromVpk(vp, wantVmts, assetDir, dryRun));
+      } catch { /* ignore */ }
+    }
+    for (const r of extractedNow) {
+      recoveredFiles.push(r);
+      recoveredMaterials.add(r.path);
+    }
+
+    const nextVmts = new Set();
+    const wantVtfs = new Set();
+    if (!dryRun && assetDir) {
+      for (const r of extractedNow) {
+        const full = join(assetDir, r.path);
+        if (!existsSync(full)) continue;
+        const refs = extractVmtReferencedAssets(readFileSync(full, "utf8"));
+        for (const iv of refs.vmts) if (!visitedVmts.has(iv) && !hasInAssetOrTarget(iv)) nextVmts.add(iv);
+        for (const tf of refs.vtfs) if (!hasInAssetOrTarget(tf)) wantVtfs.add(tf);
+      }
+    }
+    if (wantVtfs.size > 0) {
+      for (const vp of srcVpks) {
+        if (wantVtfs.size === 0 || !existsSync(vp)) break;
+        try {
+          recoveredFiles.push(...extractPathsFromVpk(vp, wantVtfs, assetDir, dryRun));
+        } catch { /* ignore */ }
+      }
+    }
+    frontierVmts = nextVmts;
+  }
+
+  const stillMissing = missingBefore.filter((rel) => !recoveredMaterials.has(rel) && !hasInAssetOrTarget(rel));
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    totalReferenced: mats.size,
+    missingBefore,
+    recoveredMaterials: [...recoveredMaterials].sort(),
+    recoveredFileCount: recoveredFiles.length,
+    stillMissing,
+    ok: stillMissing.length === 0,
+  };
 }

@@ -34,6 +34,7 @@ import {
   sealLeakingVmfWithSkyboxShell,
   demoteDecorativeWorldSolidsToFuncDetail,
   findSolidIdsNearPointfile,
+  auditAndRecoverMissingMapMaterials,
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
@@ -1037,4 +1038,29 @@ test("W3/W4: dual-layer localization (entity text + VTF 7.4 sign builder) and ar
   assert.equal(suite.scenarios[0].archetype, "SPINNING_HAZARD");
   assert.ok(suite.scenarios[0].steps.some((s) => s.action === "ent_use" && s.near));
   assert.ok(suite.scenarios[0].steps.some((s) => s.action === "assert_ent_changed"));
+});
+
+test("auditAndRecoverMissingMapMaterials detects missing non-tool materials and ignores numeric func_breakable material ids", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-mataudit-"));
+  try {
+    mkdirSync(join(dir, "materials", "custom"), { recursive: true });
+    writeFileSync(join(dir, "materials", "custom", "present_wall.vmt"), '"LightmappedGeneric" { "$basetexture" "custom/present_wall" }\n');
+    const vmf = [
+      'world { "id" "1" "classname" "worldspawn" solid { "id" "2" side { "id" "3" "material" "custom/present_wall" } side { "id" "4" "material" "TOOLS/TOOLSNODRAW" } side { "id" "5" "material" "missing/csgo_stock_glass" } } }',
+      'entity { "id" "10" "classname" "func_breakable" "material" "8" }',
+    ].join("\n");
+    const res = auditAndRecoverMissingMapMaterials({
+      vmfText: vmf,
+      assetDir: dir,
+      targetVpks: [],
+      sourceVpks: [],
+      dryRun: true,
+    });
+    assert.equal(res.totalReferenced, 2);
+    assert.deepEqual(res.missingBefore, ["materials/missing/csgo_stock_glass.vmt"]);
+    assert.deepEqual(res.stillMissing, ["materials/missing/csgo_stock_glass.vmt"]);
+    assert.equal(res.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
