@@ -39,7 +39,8 @@ import {
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
 import { VmfError } from "../src/vmf-lossless.mjs";
-import { analyzeMapMechanisms, discoverMinigameComponents, generateArchetypeE2eScenarios, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
+import { analyzeMapMechanisms, discoverMinigameComponents, generateArchetypeE2eScenarios, generateGmodLuaBridge, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
+import { discoverArtifactsAndAnchors, generateRuntimeMapConfigLua } from "../src/source-artifact-runtime.mjs";
 import {
   extractVmfEntityTexts,
   applyVmfEntityTranslations,
@@ -1058,8 +1059,122 @@ test("auditAndRecoverMissingMapMaterials detects missing non-tool materials and 
     });
     assert.equal(res.totalReferenced, 2);
     assert.deepEqual(res.missingBefore, ["materials/missing/csgo_stock_glass.vmt"]);
+    assert.equal(res.stillMissing.length, 1);
     assert.deepEqual(res.stillMissing, ["materials/missing/csgo_stock_glass.vmt"]);
     assert.equal(res.ok, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("migrateVmfCompatibility remaps CS:GO game_player_equip ammo keys and v_rif_m4a1 viewmodel props", () => {
+  const vmf = `world { "id" "1" "classname" "worldspawn" }
+entity
+{
+\t"id" "10"
+\t"classname" "game_player_equip"
+\t"targetname" "m249_bullets"
+\t"ammo_50AE" "1"
+\t"ammo_50_AW" "1"
+}
+entity
+{
+\t"id" "11"
+\t"classname" "prop_dynamic"
+\t"targetname" "m4"
+\t"model" "models/weapons/v_rif_m4a1.mdl"
+}
+`;
+  const res = migrateVmfCompatibility(vmf);
+  assert.equal(res.changed, true);
+  assert.equal(res.stats.ammoRemapped, 1);
+  assert.equal(res.stats.modelsRemapped, 1);
+  const out = res.bytes.toString("utf8");
+  assert.ok(out.includes('"ammo_556mm_box" "1"'));
+  assert.ok(!out.includes('"ammo_50_AW"'));
+  assert.ok(out.includes('"models/weapons/w_rif_m4a1.mdl"'));
+});
+
+test("generateGmodLuaBridge respects filter_activator_team and excludes weapon-parented trigger_hurt auras", () => {
+  const vmf = `world { "id" "1" "classname" "worldspawn" }
+entity { "id" "2" "classname" "filter_activator_team" "targetname" "onlyct" "filterteam" "3" }
+entity { "id" "3" "classname" "weapon_knife" "targetname" "sq_deathround" }
+entity { "id" "4" "classname" "trigger_hurt" "targetname" "hurt_sq" "parentname" "sq_deathround" "filtername" "onlyct" }
+entity { "id" "5" "classname" "trigger_hurt" "targetname" "ct_zone_hurt" "filtername" "onlyct" }
+entity
+{
+\t"id" "6"
+\t"classname" "trigger_once"
+\t"targetname" "tr_go"
+\tconnections
+\t{
+\t\t"OnStartTouch" "hurt_sq,Enable,,0,-1"
+\t\t"OnStartTouch" "ct_zone_hurt,Enable,,0,-1"
+\t}
+}
+`;
+  const analysis = analyzeMapMechanisms(vmf);
+  const { luaText: lua } = generateGmodLuaBridge(analysis, { mapName: "test_filter_map" });
+  assert.ok(!lua.includes('["hurt_sq"]'), "weapon-parented aura trigger_hurt must be excluded from instant tick");
+  assert.ok(lua.includes('["ct_zone_hurt"] = { team = 3, negated = false }'), "team filter metadata must be preserved");
+  assert.ok(lua.includes("ply:Team() == spec.team"), "generated bridge must enforce team filter");
+});
+
+test("discoverArtifactsAndAnchors finds sink anchors, implicit tag edges, VScript classes, and emits pure-data runtime config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-artifact-"));
+  try {
+    mkdirSync(join(dir, "scripts", "vscripts"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "vscripts", "simple.nut"), 'function addhp(amount) { activator.SetHealth(activator.GetHealth() + amount); activator.SetMaxHealth(activator.GetHealth()); }\n');
+    writeFileSync(join(dir, "scripts", "vscripts", "complex.nut"), 'function spawn_bomb() { local e = Entities.CreateByClassname("env_explosion"); }\n');
+
+    const vmf = `world { "id" "1" "classname" "worldspawn" }
+entity { "id" "2" "classname" "filter_activator_team" "targetname" "onlyct" "filterteam" "3" }
+entity { "id" "3" "classname" "filter_activator_name" "targetname" "is_c4" "filtername" "c4holder" }
+entity { "id" "4" "classname" "player_speedmod" "targetname" "speedmod" }
+entity { "id" "5" "classname" "player_weaponstrip" "targetname" "killweapon" }
+entity {
+\t"id" "6" "classname" "weapon_c4" "targetname" "hidden_c4" "origin" "5000 0 0"
+\tconnections { "OnPlayerPickup" "!activator,AddOutput,targetname c4holder,0,-1" }
+}
+entity {
+\t"id" "7" "classname" "trigger_once" "targetname" "c4_zone" "filtername" "is_c4"
+\tconnections { "OnStartTouch" "exp_hidden,Explode,,0,-1" }
+}
+entity { "id" "8" "classname" "env_explosion" "targetname" "exp_hidden" "iMagnitude" "512" "iRadiusOverride" "384" }
+entity {
+\t"id" "9" "classname" "weapon_knife" "targetname" "sq02" "origin" "0 0 0"
+\tconnections { "OnPlayerPickup" "speedmod,ModifySpeed,1.2,0,-1" "OnPlayerPickup" "!activator,AddOutput,health 199,0,-1" }
+}
+entity {
+\t"id" "10" "classname" "trigger_once" "origin" "4 0 0"
+\tconnections { "OnStartTouch" "sb_ui,Activate,,0,-1" "OnStartTouch" "killweapon,Strip,,0,-1" }
+}
+entity {
+\t"id" "11" "classname" "game_ui" "targetname" "sb_ui"
+\tconnections { "PressedAttack2" "suicide_bomb,Explode,,0,-1" "PressedAttack2" "sb_ui,Deactivate,,0,-1" }
+}
+entity { "id" "12" "classname" "env_explosion" "targetname" "suicide_bomb" "parentname" "sq02" "iMagnitude" "512" "iRadiusOverride" "384" }
+entity { "id" "13" "classname" "weapon_knife" "targetname" "sq_death" "origin" "200 0 0" }
+entity { "id" "14" "classname" "trigger_hurt" "targetname" "hurt_sq" "parentname" "sq_death" "filtername" "onlyct" "damage" "9999" }
+entity { "id" "15" "classname" "logic_script" "targetname" "sc1" "vscripts" "simple.nut complex.nut" }
+`;
+    const audit = discoverArtifactsAndAnchors(vmf, { vscriptDir: dir });
+    assert.equal(audit.summary.explosionCount, 2);
+    assert.equal(audit.summary.implicitTagEdgeCount, 1);
+    assert.equal(audit.implicitTagEdges[0].tag, "c4holder");
+    assert.equal(audit.summary.vscriptNeedsManualPort, 1);
+    assert.equal(audit.runtimeConfig.vscripts.addhp.op, "add_health");
+    assert.ok(audit.runtimeConfig.weaponPickups.sq02);
+    assert.ok(audit.runtimeConfig.weaponPickups.hidden_c4);
+    assert.ok(audit.runtimeConfig.gameUiAttack2.sq02);
+    assert.equal(audit.runtimeConfig.gameUiAttack2.sq02.once, true);
+    assert.ok(audit.runtimeConfig.weaponAuras.sq_death);
+    assert.equal(audit.runtimeConfig.weaponAuras.sq_death.filterTeam, 3);
+
+    const cfg = generateRuntimeMapConfigLua(audit, { mapName: "test_runtime_map" });
+    assert.ok(cfg.luaText.includes('AIHammerRuntime.RegisterMap("test_runtime_map", CONFIG)'));
+    assert.ok(cfg.luaText.includes("NEEDS_MANUAL_PORT"));
+    assert.deepEqual(cfg.manualPortScripts, ["complex.nut"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

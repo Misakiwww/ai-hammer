@@ -91,13 +91,24 @@ export const CSGO_REMOVE_WEAPONS = Object.freeze(new Set([
   "weapon_tagrenade",
 ]));
 
+export const CSGO_AMMO_REMAP = Object.freeze({
+  // Non-standard / CS:GO-only ammo keys in game_player_equip -> standard CS:S/GMod ammo entities
+  ammo_50_aw: "ammo_556mm_box",
+  ammo_50ae_aw: "ammo_556mm_box",
+});
+
 export const CSGO_MODEL_REMAP = Object.freeze({
   // World/viewmodel weapon props: remap CS:GO-only & viewmodel (v_*) props to clean GMod/CS:S world models (w_*)
   "models/weapons/v_rif_ak47.mdl": "models/weapons/w_rif_ak47.mdl",
+  "models/weapons/v_rif_m4a1.mdl": "models/weapons/w_rif_m4a1.mdl",
+  "models/weapons/v_rif_m4a1_s.mdl": "models/weapons/w_rif_m4a1.mdl",
   "models/weapons/v_rif_aug.mdl": "models/weapons/w_rif_aug.mdl",
   "models/weapons/v_rif_sg556.mdl": "models/weapons/w_rif_sg552.mdl",
   "models/weapons/w_rif_sg556.mdl": "models/weapons/w_rif_sg552.mdl",
   "models/weapons/v_smg_p90.mdl": "models/weapons/w_smg_p90.mdl",
+  "models/weapons/v_pist_deagle.mdl": "models/weapons/w_pist_deagle.mdl",
+  "models/weapons/v_snip_awp.mdl": "models/weapons/w_snip_awp.mdl",
+  "models/weapons/v_mach_m249para.mdl": "models/weapons/w_mach_m249para.mdl",
   "models/weapons/w_rif_m4a1_s.mdl": "models/weapons/w_rif_m4a1.mdl",
   "models/weapons/w_pist_p250.mdl": "models/weapons/w_pist_p228.mdl",
   "models/weapons/w_pist_hkp2000.mdl": "models/weapons/w_pist_usp.mdl",
@@ -308,6 +319,8 @@ export function auditBranchCompatibility(vmfInput, {
         if (cls === "game_player_equip") {
           if (Object.hasOwn(CSGO_WEAPON_REMAP, kl)) {
             weaponRemaps.push({ id, scope: "game_player_equip", from: kl, to: CSGO_WEAPON_REMAP[kl], targetname });
+          } else if (Object.hasOwn(CSGO_AMMO_REMAP, kl)) {
+            weaponRemaps.push({ id, scope: "game_player_equip", from: kl, to: CSGO_AMMO_REMAP[kl], targetname });
           } else if (CSGO_REMOVE_WEAPONS.has(kl)) {
             unsupportedWeapons.push({ id, scope: "game_player_equip", weapon: kl, targetname });
           }
@@ -452,6 +465,7 @@ export function migrateVmfCompatibility(vmfInput, {
     entitiesRemoved: 0,
     classesRemapped: 0,
     weaponsRemapped: 0,
+    ammoRemapped: 0,
     weaponsRemoved: 0,
     modelsRemapped: 0,
     keyvaluesStripped: 0,
@@ -541,6 +555,13 @@ export function migrateVmfCompatibility(vmfInput, {
             const repl = origLine.replace(new RegExp(`"${child.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${target}"`);
             edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
             stats.weaponsRemapped++;
+            continue;
+          }
+          if (remapWeapons && Object.hasOwn(CSGO_AMMO_REMAP, kl)) {
+            const target = CSGO_AMMO_REMAP[kl];
+            const repl = origLine.replace(new RegExp(`"${child.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${target}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.ammoRemapped++;
             continue;
           }
           if (stripUnsupportedEntities && CSGO_REMOVE_WEAPONS.has(kl)) {

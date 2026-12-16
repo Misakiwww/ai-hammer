@@ -162,6 +162,10 @@ export function analyzeMapMechanisms(vmfInput) {
       targetname,
       targetnameLower,
       target: (pm.get("target")?.value ?? "").trim(),
+      filtername: (pm.get("filtername")?.value ?? "").trim(),
+      parentname: (pm.get("parentname")?.value ?? "").trim(),
+      filterteam: pm.get("filterteam")?.value != null ? Number(pm.get("filterteam").value) : null,
+      negated: pm.get("negated")?.value === "1",
       entityTemplate: (pm.get("entitytemplate")?.value ?? "").trim(),
       startDisabled: pm.get("startdisabled")?.value ?? "0",
       spawnflags: Number(pm.get("spawnflags")?.value ?? "0") || 0,
@@ -278,6 +282,10 @@ export function analyzeMapMechanisms(vmfInput) {
           if (edge.inputLower === "enable" || edge.inputLower === "toggle") {
             for (const tgt of targets) {
               if (tgt.classname === "trigger_hurt") {
+                const filterEnts = tgt.filtername ? (byName.get(tgt.filtername.toLowerCase()) ?? []) : [];
+                const teamFilter = filterEnts.find((f) => f.classname === "filter_activator_team" && Number.isFinite(f.filterteam));
+                const parentEnts = tgt.parentname ? (byName.get(tgt.parentname.toLowerCase()) ?? []) : [];
+                const isWeaponParented = parentEnts.some((p) => p.classname.startsWith("weapon_"));
                 triggerHurtEnableEdges.push({
                   fromId: ent.id,
                   fromName: ent.targetname,
@@ -285,6 +293,10 @@ export function analyzeMapMechanisms(vmfInput) {
                   triggerHurtId: tgt.id,
                   triggerHurtName: tgt.targetname,
                   input: edge.input,
+                  filtername: tgt.filtername || null,
+                  filterTeam: teamFilter ? teamFilter.filterteam : null,
+                  filterNegated: teamFilter ? Boolean(teamFilter.negated) : false,
+                  isWeaponParented,
                 });
               }
             }
@@ -471,7 +483,21 @@ export function generateGmodLuaBridge(analysis, { mapName = "ported_map", vscrip
   const safeMap = String(mapName || "ported_map").replace(/\.bsp$/i, "").replace(/\.vmf$/i, "").toLowerCase();
   const { triggerHurtEnableEdges, envEntityMakerBrushTraps, vscriptCarriers, vscriptCalls } = analysis.engineDiffs;
 
-  const uniqueHurts = [...new Set(triggerHurtEnableEdges.map((e) => e.triggerHurtName).filter(Boolean))].sort();
+  // Deduplicate trigger_hurt traps, excluding weapon-parented aura triggers (which follow a carrier)
+  // and preserving team filter metadata so AIHammer_TriggerHurtTick never friendly-fires.
+  const hurtMetaByName = new Map();
+  for (const e of triggerHurtEnableEdges) {
+    if (!e.triggerHurtName || e.isWeaponParented) continue;
+    const key = e.triggerHurtName.toLowerCase();
+    if (!hurtMetaByName.has(key)) {
+      hurtMetaByName.set(key, {
+        name: key,
+        filterTeam: Number.isFinite(e.filterTeam) ? e.filterTeam : null,
+        filterNegated: Boolean(e.filterNegated),
+      });
+    }
+  }
+  const uniqueHurts = [...hurtMetaByName.keys()].sort();
   const uniqueFuncs = [...new Set(vscriptCalls.map((c) => c.funcName).filter(Boolean))].sort();
   const uniqueScripts = [...new Set(vscriptCarriers.flatMap((c) => c.scripts))].sort();
 
@@ -485,13 +511,18 @@ export function generateGmodLuaBridge(analysis, { mapName = "ported_map", vscrip
     ``,
   ];
 
-  // 1. Working trigger_hurt instant-contact damage fix
+  // 1. Working trigger_hurt instant-contact damage fix (filter-aware, excludes weapon-parented auras)
   if (uniqueHurts.length > 0) {
     lines.push(`-- [AUTO-FIX] GMod trigger_hurt.Enable does not tick already-touching players.`);
-    lines.push(`-- Intercepts Enable/Toggle on map trigger_hurt entities and applies immediate damage to overlapping players.`);
+    lines.push(`-- Intercepts Enable/Toggle on map trigger_hurt entities and applies immediate damage to overlapping players (respecting filter_activator_team).`);
     lines.push(`local TRIGGER_HURT_TARGETS = {`);
     for (const h of uniqueHurts) {
-      lines.push(`    ["${h.toLowerCase()}"] = true,`);
+      const meta = hurtMetaByName.get(h);
+      if (meta.filterTeam != null) {
+        lines.push(`    ["${h}"] = { team = ${meta.filterTeam}, negated = ${meta.filterNegated ? "true" : "false"} },`);
+      } else {
+        lines.push(`    ["${h}"] = true,`);
+      }
     }
     lines.push(`}`);
     lines.push(``);
@@ -500,7 +531,8 @@ export function generateGmodLuaBridge(analysis, { mapName = "ported_map", vscrip
     lines.push(`    local inp = string.lower(inputName or "")`);
     lines.push(`    if inp ~= "enable" and inp ~= "toggle" then return end`);
     lines.push(`    local name = string.lower(ent:GetName() or "")`);
-    lines.push(`    if not TRIGGER_HURT_TARGETS[name] then return end`);
+    lines.push(`    local spec = TRIGGER_HURT_TARGETS[name]`);
+    lines.push(`    if not spec then return end`);
     lines.push(`    timer.Simple(0.05, function()`);
     lines.push(`        if not IsValid(ent) then return end`);
     lines.push(`        local mins, maxs = ent:WorldSpaceAABB()`);
@@ -508,6 +540,11 @@ export function generateGmodLuaBridge(analysis, { mapName = "ported_map", vscrip
     lines.push(`        if dmgVal <= 0 then return end -- negative damage = heal zone, do not hurt`);
     lines.push(`        for _, ply in ipairs(ents.FindInBox(mins, maxs)) do`);
     lines.push(`            if IsValid(ply) and ply:IsPlayer() and ply:Alive() then`);
+    lines.push(`                if istable(spec) and spec.team ~= nil then`);
+    lines.push(`                    local matched = (ply:Team() == spec.team)`);
+    lines.push(`                    if spec.negated then matched = not matched end`);
+    lines.push(`                    if not matched then continue end`);
+    lines.push(`                end`);
     lines.push(`                local d = DamageInfo()`);
     lines.push(`                d:SetDamage(dmgVal)`);
     lines.push(`                d:SetAttacker(ent)`);
