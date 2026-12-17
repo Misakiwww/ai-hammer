@@ -797,8 +797,10 @@ const GLOBAL_BUS_CLASSES = new Set([
   "logic_auto",
   "player_weaponstrip",
   "game_player_equip",
+  "player_speedmod",
   "env_fade",
   "point_viewcontrol",
+  "filter_activator_team",
 ]);
 
 const MECHANISM_INTERACTIVE_CLASSES = new Set([
@@ -889,6 +891,19 @@ function classifyComponentArchetype(members) {
   const hasDoor = members.some((m) =>
     m.classname === "func_door" || m.classname === "func_door_rotating" || m.classname === "func_wall_toggle" || m.classname === "func_brush"
   );
+  // Detect timed bhop blocks: trigger_multiple with >=2 AddOutput targetname connections on !activator
+  const isTimedBhopTrigger = (m) => {
+    if (m.classname !== "trigger_multiple") return false;
+    const tnConns = (m.connections || []).filter(
+      (c) =>
+        c.targetLower === "!activator" &&
+        /^addoutput$/i.test(c.input || "") &&
+        /^targetname\s+/i.test(String(c.param || "").trim())
+    );
+    return tnConns.length >= 2;
+  };
+  const hasBhopTrigger = members.some(isTimedBhopTrigger);
+  if (hasBhopTrigger && hasTeleport) return "BHOP_TIMED_FILTER";
   if (hasMotor && hasHurt) return "SPINNING_HAZARD";
   if (hasHurt) return "HAZARD_ARENA";
   if (hasRoulette) return "ROULETTE_OR_SPINNER";
@@ -999,7 +1014,8 @@ export function discoverMinigameComponents(vmfInput) {
 
   const isBusNode = (n) => {
     if (GLOBAL_BUS_CLASSES.has(n.classname)) return true;
-    if ((n.classname === "ambient_generic" || n.classname === "env_soundscape") && inDegree[n.idx] >= 4) return true;
+    if ((n.classname === "ambient_generic" || n.classname === "env_soundscape" || n.classname === "env_sprite") && inDegree[n.idx] >= 4) return true;
+    if (n.classname.startsWith("filter_") && inDegree[n.idx] >= 4) return true;
     return false;
   };
 
@@ -1076,6 +1092,38 @@ export function discoverMinigameComponents(vmfInput) {
     const doors = members.filter((m) => m.classname === "func_door" || m.classname === "func_door_rotating");
     const breakables = members.filter((m) => m.classname === "func_breakable");
     const logic = members.filter((m) => m.classname.startsWith("logic_") || m.classname === "math_counter");
+    const bhopBlocks = members
+      .filter((m) => {
+        if (m.classname !== "trigger_multiple") return false;
+        const tnConns = (m.connections || []).filter(
+          (c) =>
+            c.targetLower === "!activator" &&
+            /^addoutput$/i.test(c.input || "") &&
+            /^targetname\s+/i.test(String(c.param || "").trim())
+        );
+        return tnConns.length >= 2;
+      })
+      .map((m) => {
+        const delays = m.connections
+          .filter(
+            (c) =>
+              c.targetLower === "!activator" &&
+              /^addoutput$/i.test(c.input || "") &&
+              /^targetname\s+/i.test(String(c.param || "").trim())
+          )
+          .map((c) => c.delay)
+          .sort((a, b) => a - b);
+        const minDelay = delays[0] ?? 0;
+        const maxDelay = delays[delays.length - 1] ?? minDelay;
+        return {
+          id: m.id,
+          targetname: m.targetname,
+          origin: m.origin,
+          minDelay,
+          maxDelay,
+          windowMs: Math.round((maxDelay - minDelay) * 1000),
+        };
+      });
 
     // Pick a human-readable label without relying on naming for discovery
     const namedMembers = members.map((m) => m.targetname).filter(Boolean);
@@ -1101,7 +1149,9 @@ export function discoverMinigameComponents(vmfInput) {
         doors: doors.length,
         breakables: breakables.length,
         logic: logic.length,
+        bhopBlocks: bhopBlocks.length,
       },
+      bhopBlocks,
       buttons: buttons.map((b) => ({
         id: b.id,
         classname: b.classname,
@@ -1137,8 +1187,133 @@ export function discoverMinigameComponents(vmfInput) {
         targetname: d.targetname,
         origin: d.origin,
       })),
+      members: members.map((m) => ({
+        id: m.id,
+        classname: m.classname,
+        targetname: m.targetname,
+        origin: m.origin,
+        damage: m.damage,
+        startDisabled: m.startDisabled,
+        target: m.target,
+        parentname: m.parentname,
+        filtername: m.filtername,
+        entityTemplate: m.entityTemplate,
+        templateTargets: m.templateTargets,
+        io: m.connections,
+      })),
       entityNames: [...new Set(namedMembers)],
     });
+  }
+
+  // Also detect standalone timed-bhop clusters (trigger_multiple with !activator AddOutput targetname
+  // paired spatially with filtered trigger_teleport, which have no direct IO edge between them)
+  const standaloneBhopTriggers = nodes.filter((n) => {
+    if (n.classname !== "trigger_multiple" || !n.origin) return false;
+    const tnConns = (n.connections || []).filter(
+      (c) =>
+        c.targetLower === "!activator" &&
+        /^addoutput$/i.test(c.input || "") &&
+        /^targetname\s+/i.test(String(c.param || "").trim())
+    );
+    return tnConns.length >= 2;
+  });
+  const filteredTeleports = nodes.filter(
+    (n) => n.classname === "trigger_teleport" && n.filtername && n.origin
+  );
+  if (standaloneBhopTriggers.length > 0 && filteredTeleports.length > 0) {
+    const alreadyCovered = new Set(
+      components.flatMap((c) => (c.bhopBlocks || []).map((b) => b.id))
+    );
+    const uncovered = standaloneBhopTriggers.filter((n) => !alreadyCovered.has(n.id));
+    if (uncovered.length > 0) {
+      // Group by nearest filtered trigger_teleport (i.e. per-stage bhop lane)
+      const byTp = new Map();
+      for (const trig of uncovered) {
+        let bestTp = null;
+        let bestDist = Infinity;
+        for (const tp of filteredTeleports) {
+          const d = Math.hypot(
+            (trig.origin.x || 0) - (tp.origin.x || 0),
+            (trig.origin.y || 0) - (tp.origin.y || 0),
+            (trig.origin.z || 0) - (tp.origin.z || 0)
+          );
+          if (d < bestDist) {
+            bestDist = d;
+            bestTp = tp;
+          }
+        }
+        if (bestTp && bestDist <= 1200) {
+          if (!byTp.has(bestTp.id)) byTp.set(bestTp.id, { tp: bestTp, triggers: [] });
+          byTp.get(bestTp.id).triggers.push(trig);
+        }
+      }
+      const allBlocks = [];
+      const pairedTps = [];
+      for (const { tp, triggers } of byTp.values()) {
+        pairedTps.push(tp);
+        for (const m of triggers) {
+          const delays = m.connections
+            .filter(
+              (c) =>
+                c.targetLower === "!activator" &&
+                /^addoutput$/i.test(c.input || "") &&
+                /^targetname\s+/i.test(String(c.param || "").trim())
+            )
+            .map((c) => c.delay)
+            .sort((a, b) => a - b);
+          const minDelay = delays[0] ?? 0;
+          const maxDelay = delays[delays.length - 1] ?? minDelay;
+          allBlocks.push({
+            id: m.id,
+            targetname: m.targetname,
+            origin: m.origin,
+            minDelay,
+            maxDelay,
+            windowMs: Math.round((maxDelay - minDelay) * 1000),
+            pairedTeleportId: tp.id,
+            pairedTeleportTarget: tp.target,
+            filtername: tp.filtername,
+          });
+        }
+      }
+      if (allBlocks.length > 0) {
+        const cx = Math.round((allBlocks.reduce((s, b) => s + b.origin.x, 0) / allBlocks.length) * 10) / 10;
+        const cy = Math.round((allBlocks.reduce((s, b) => s + b.origin.y, 0) / allBlocks.length) * 10) / 10;
+        const cz = Math.round((allBlocks.reduce((s, b) => s + b.origin.z, 0) / allBlocks.length) * 10) / 10;
+        components.push({
+          archetype: "BHOP_TIMED_FILTER",
+          label: `bhop_timed_filter_${pairedTps[0]?.filtername || "course"}`,
+          centroid: { x: cx, y: cy, z: cz },
+          counts: {
+            total: allBlocks.length + pairedTps.length,
+            buttons: 0,
+            anonymousButtons: 0,
+            teleports: pairedTps.length,
+            hurts: 0,
+            motors: 0,
+            doors: 0,
+            breakables: 0,
+            logic: 0,
+            bhopBlocks: allBlocks.length,
+          },
+          bhopBlocks: allBlocks,
+          buttons: [],
+          teleports: pairedTps.map((t) => ({
+            id: t.id,
+            targetname: t.targetname,
+            origin: t.origin,
+            target: t.target,
+            startDisabled: t.startDisabled,
+            filtername: t.filtername,
+            spawnflags: t.spawnflags,
+          })),
+          hurts: [],
+          motors: [],
+          doors: [],
+          entityNames: [...new Set(pairedTps.map((t) => t.targetname || t.filtername).filter(Boolean))],
+        });
+      }
+    }
   }
 
   // Sort by complexity descending (largest minigames first)
@@ -1191,6 +1366,60 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
 
   for (const comp of discovery.components) {
     if (scenarios.length >= maxScenarios) break;
+
+    if (comp.archetype === "BHOP_TIMED_FILTER" && (comp.bhopBlocks?.length || 0) > 0) {
+      // Pick up to 2 representative bhop blocks from distinct stages/teleports
+      const picked = [];
+      const seenTp = new Set();
+      for (const blk of comp.bhopBlocks) {
+        if (!blk.origin) continue;
+        const key = blk.pairedTeleportId || blk.id;
+        if (seenTp.has(key)) continue;
+        seenTp.add(key);
+        picked.push(blk);
+        if (picked.length >= 2) break;
+      }
+      for (let bi = 0; bi < picked.length; bi++) {
+        if (scenarios.length >= maxScenarios) break;
+        const blk = picked[bi];
+        const steps = [
+          { action: "convar", name: "sbox_godmode", value: "0" },
+          { action: "convar", name: "bot_zombie", value: "1" },
+          { action: "bots_ensure", count: 1 },
+          { action: "wait", ms: 400 },
+          { action: "spawn", target: { bot_index: 1 } },
+          { action: "wait", ms: 200 },
+          {
+            action: "set_pos",
+            target: { bot_index: 1 },
+            x: blk.origin.x,
+            y: blk.origin.y,
+            z: Math.round((blk.origin.z + 20) * 10) / 10,
+            settleMs: 120,
+          },
+          { action: "snapshot_player", saveAs: "bot_on_block", target: { bot_index: 1 } },
+          { action: "wait", ms: Math.max(800, (blk.windowMs || 50) + 600) },
+          { action: "assert_player_teleported", fromSnapshot: "bot_on_block", target: { bot_index: 1 }, minDist: 48 },
+        ];
+        scenarios.push({
+          schema: "ai-hammer-e2e-scenario-v1",
+          id: `${comp.componentId}_bhop_block_${bi + 1}`,
+          name: `${comp.label} block #${bi + 1} stand-still warp (${blk.windowMs}ms window)`,
+          map: mapName,
+          componentId: comp.componentId,
+          archetype: comp.archetype,
+          label: comp.label,
+          meta: {
+            blockId: blk.id,
+            windowMs: blk.windowMs,
+            pairedTeleportTarget: blk.pairedTeleportTarget || null,
+          },
+          steps,
+        });
+      }
+      continue;
+    }
+
     const validBtns = comp.buttons.filter((b) => btnSelector(b));
     if (!validBtns.length) continue;
     const rankedBtns = [...validBtns].sort((a, b) => scoreButtonAsStart(b) - scoreButtonAsStart(a));
@@ -1298,5 +1527,333 @@ export function generateArchetypeE2eScenarios(vmfInput, { mapName = "map", maxSc
     componentCount: discovery.componentCount,
     scenarioCount: scenarios.length,
     scenarios,
+  };
+}
+
+/**
+ * Build a two-tier Map Mechanism Dossier for AI-driven E2E planning:
+ *   - Tier 1 (`summary`): compact whole-map index (bus-cut + spatially grouped
+ *     single-entity orphans) so an AI sees 100% of minigames in one glance.
+ *   - Tier 2 (`detailsById`): full per-component IO edge tables, coordinates,
+ *     delays, filters, and template targets for on-demand drill-down.
+ */
+export function buildMapMechanismDossier(vmfInput, { mapName = "map", orphanMergeRadius = 256 } = {}) {
+  const discovery = discoverMinigameComponents(vmfInput);
+  const multi = [];
+  const orphans = [];
+  for (const c of discovery.components) {
+    if ((c.counts?.total || 0) <= 1 && c.centroid) orphans.push(c);
+    else multi.push(c);
+  }
+
+  // Group nearby single-entity orphans spatially (e.g. armory weapon buttons)
+  const used = new Uint8Array(orphans.length);
+  const mergedComponents = [...multi];
+  for (let i = 0; i < orphans.length; i++) {
+    if (used[i]) continue;
+    used[i] = 1;
+    const cluster = [orphans[i]];
+    const queue = [orphans[i]];
+    while (queue.length) {
+      const cur = queue.shift();
+      for (let j = 0; j < orphans.length; j++) {
+        if (used[j]) continue;
+        const d = Math.hypot(
+          cur.centroid.x - orphans[j].centroid.x,
+          cur.centroid.y - orphans[j].centroid.y,
+          cur.centroid.z - orphans[j].centroid.z
+        );
+        if (d <= orphanMergeRadius) {
+          used[j] = 1;
+          cluster.push(orphans[j]);
+          queue.push(orphans[j]);
+        }
+      }
+    }
+    if (cluster.length === 1) {
+      mergedComponents.push(cluster[0]);
+    } else {
+      const allMembers = cluster.flatMap((c) => c.members || []);
+      const allButtons = cluster.flatMap((c) => c.buttons || []);
+      const allTps = cluster.flatMap((c) => c.teleports || []);
+      const allHurts = cluster.flatMap((c) => c.hurts || []);
+      const names = [...new Set(cluster.flatMap((c) => c.entityNames || []))];
+      const cx = Math.round((cluster.reduce((s, c) => s + c.centroid.x, 0) / cluster.length) * 10) / 10;
+      const cy = Math.round((cluster.reduce((s, c) => s + c.centroid.y, 0) / cluster.length) * 10) / 10;
+      const cz = Math.round((cluster.reduce((s, c) => s + c.centroid.z, 0) / cluster.length) * 10) / 10;
+      mergedComponents.push({
+        archetype: "SPATIAL_CLUSTER",
+        label: `cluster_${names[0] || "area"}@${Math.round(cx)},${Math.round(cy)}`,
+        centroid: { x: cx, y: cy, z: cz },
+        counts: {
+          total: allMembers.length || cluster.length,
+          buttons: allButtons.length,
+          anonymousButtons: allButtons.filter((b) => !b.targetname).length,
+          teleports: allTps.length,
+          hurts: allHurts.length,
+          motors: 0,
+          doors: 0,
+          breakables: 0,
+          logic: 0,
+          bhopBlocks: 0,
+        },
+        buttons: allButtons,
+        teleports: allTps,
+        hurts: allHurts,
+        motors: [],
+        doors: [],
+        bhopBlocks: [],
+        members: allMembers,
+        entityNames: names,
+      });
+    }
+  }
+
+  mergedComponents.sort((a, b) => (b.counts?.total || 0) - (a.counts?.total || 0) || a.label.localeCompare(b.label));
+
+  const summaryItems = [];
+  const detailsById = {};
+
+  mergedComponents.forEach((c, idx) => {
+    const componentId = `comp_${String(idx + 1).padStart(2, "0")}`;
+    const members = c.members || [];
+    const classes = [...new Set(members.map((m) => m.classname))];
+    let maxDelay = 0;
+    for (const m of members) {
+      for (const io of m.io || []) {
+        if (Number(io.delay || 0) > maxDelay) maxDelay = Number(io.delay || 0);
+      }
+    }
+    const filters = [...new Set(members.map((m) => m.filtername).filter(Boolean))];
+    const features = [];
+    if (classes.includes("logic_case")) features.push("logic_case");
+    if (classes.includes("math_counter")) features.push("math_counter");
+    if (classes.includes("point_template") || classes.includes("env_entity_maker")) features.push("spawner");
+    if (classes.includes("func_brush")) features.push("func_brush");
+    if (classes.some((cl) => cl.startsWith("weapon_") || cl === "game_ui")) features.push("weapon_or_ui");
+    if (c.archetype === "BHOP_TIMED_FILTER" || (c.bhopBlocks?.length || 0) > 0) features.push("bhop_timed_filter");
+    if (filters.length > 0) features.push(`filters:${filters.slice(0, 3).join(",")}`);
+
+    summaryItems.push({
+      componentId,
+      archetype: c.archetype,
+      label: c.label,
+      centroid: c.centroid,
+      counts: c.counts,
+      maxIoDelaySec: Math.round(maxDelay * 100) / 100,
+      features,
+      sampleNames: (c.entityNames || []).slice(0, 6),
+    });
+
+    detailsById[componentId] = {
+      componentId,
+      archetype: c.archetype,
+      label: c.label,
+      centroid: c.centroid,
+      counts: c.counts,
+      maxIoDelaySec: Math.round(maxDelay * 100) / 100,
+      filters,
+      features,
+      bhopBlocks: c.bhopBlocks || [],
+      buttons: c.buttons || [],
+      teleports: c.teleports || [],
+      hurts: c.hurts || [],
+      motors: c.motors || [],
+      doors: c.doors || [],
+      members,
+    };
+  });
+
+  // Build lightweight whole-VMF entity index for static E2E plan validation
+  const parsedForIndex = parseVmf(Buffer.isBuffer(vmfInput) ? vmfInput : Buffer.from(String(vmfInput || ""), "utf8"));
+  const targetnames = new Set();
+  const indexedButtons = [];
+  for (const ent of parsedForIndex.entities || []) {
+    const kv = getPairMap(ent);
+    const cls = (kv.get("classname")?.value || "").trim().toLowerCase();
+    const tn = (kv.get("targetname")?.value || "").trim();
+    if (tn) targetnames.add(tn.toLowerCase());
+    if (cls === "func_button") {
+      const originStr = kv.get("origin")?.value || "";
+      const parts = originStr.trim().split(/\s+/).map(Number);
+      const origin = parts.length === 3 && parts.every(Number.isFinite)
+        ? { x: parts[0], y: parts[1], z: parts[2] }
+        : null;
+      indexedButtons.push({
+        id: kv.get("id")?.value || "",
+        targetname: tn,
+        origin,
+      });
+    }
+  }
+
+  return {
+    schema: "source1-map-mechanism-dossier-v1",
+    mapName,
+    totalEntities: discovery.totalEntities,
+    cutBusNodes: discovery.cutBusNodes,
+    componentCount: summaryItems.length,
+    summary: summaryItems,
+    detailsById,
+    entityIndex: {
+      targetnames: [...targetnames],
+      buttons: indexedButtons,
+    },
+  };
+}
+
+const VALID_E2E_STEP_ACTIONS = new Set([
+  "convar",
+  "bots_ensure",
+  "cleanup_map",
+  "spawn",
+  "kill",
+  "set_pos",
+  "ent_use",
+  "pickup_weapon",
+  "input_key",
+  "input_hold",
+  "set_team",
+  "ent_count",
+  "wait",
+  "snapshot_ent",
+  "snapshot_ents",
+  "snapshot_player",
+  "assert_ent_changed",
+  "assert_any_ent_changed",
+  "assert_ent_count_delta",
+  "assert_player_state",
+  "assert_player_teleported",
+  "assert_player_damaged",
+  "capture",
+]);
+
+const ASSERTION_E2E_STEP_ACTIONS = new Set([
+  "assert_ent_changed",
+  "assert_any_ent_changed",
+  "assert_ent_count_delta",
+  "assert_player_state",
+  "assert_player_teleported",
+  "assert_player_damaged",
+]);
+
+/**
+ * Hard coverage & static sanity gate:
+ *   1. Every component in the dossier MUST either be referenced by at least one
+ *      E2E scenario (`componentId` or `componentIds[]`) OR explicitly listed in
+ *      `plan.skipped` with a non-empty `reason`. Zero silent omissions.
+ *   2. Every scenario step is statically checked for valid action names,
+ *      in-order snapshot references (`fromSnapshot` -> prior `saveAs`), and
+ *      (when `dossier.entityIndex` is present) real VMF entity names & button `near` hits.
+ */
+export function validateE2ePlanCoverage(dossier, plan) {
+  const allIds = new Set((dossier?.summary || []).map((c) => c.componentId));
+  const covered = new Set();
+  const skipped = new Map();
+  const unknownComponentIds = [];
+  const invalidSkipReasons = [];
+  const stepErrors = [];
+  const seenScenarioIds = new Set();
+
+  const knownTargetnames = dossier?.entityIndex?.targetnames
+    ? new Set(dossier.entityIndex.targetnames.map((n) => String(n).toLowerCase()))
+    : null;
+  const knownButtons = Array.isArray(dossier?.entityIndex?.buttons) ? dossier.entityIndex.buttons : null;
+
+  for (const sc of plan?.scenarios || []) {
+    const scId = sc?.id || "(unnamed)";
+    if (sc?.id) {
+      if (seenScenarioIds.has(sc.id)) {
+        stepErrors.push(`${scId}: duplicate scenario id`);
+      }
+      seenScenarioIds.add(sc.id);
+    }
+
+    const ids = [];
+    if (sc.componentId) ids.push(sc.componentId);
+    if (Array.isArray(sc.componentIds)) ids.push(...sc.componentIds);
+    for (const id of ids) {
+      if (!allIds.has(id)) unknownComponentIds.push(id);
+      else covered.add(id);
+    }
+
+    const savedSnapshots = new Set();
+    let assertionCount = 0;
+    let captureCount = 0;
+    for (let i = 0; i < (sc.steps || []).length; i++) {
+      const st = sc.steps[i];
+      const stepTag = `${scId}#${i + 1}`;
+      if (!st || !VALID_E2E_STEP_ACTIONS.has(st.action)) {
+        stepErrors.push(`${stepTag}: unknown action '${st?.action}'`);
+        continue;
+      }
+      if (ASSERTION_E2E_STEP_ACTIONS.has(st.action)) assertionCount++;
+      if (st.action === "capture") captureCount++;
+      if (st.fromSnapshot && !savedSnapshots.has(st.fromSnapshot)) {
+        stepErrors.push(`${stepTag} (${st.action}): missing prior snapshot '${st.fromSnapshot}'`);
+      }
+      if (st.saveAs) savedSnapshots.add(st.saveAs);
+
+      if (knownTargetnames && st.name && (st.action === "ent_use" || st.action === "pickup_weapon" || st.action === "snapshot_ent" || st.action === "snapshot_ents")) {
+        if (!knownTargetnames.has(String(st.name).toLowerCase())) {
+          stepErrors.push(`${stepTag} (${st.action}): entity name '${st.name}' not found in VMF`);
+        }
+      }
+
+      if (knownButtons && st.action === "ent_use" && st.near) {
+        const radius = Number(st.near.radius ?? 96);
+        const hit = knownButtons.some((b) =>
+          b.origin &&
+          Math.hypot(
+            b.origin.x - Number(st.near.x || 0),
+            b.origin.y - Number(st.near.y || 0),
+            b.origin.z - Number(st.near.z || 0)
+          ) <= radius
+        );
+        if (!hit) {
+          stepErrors.push(`${stepTag} (ent_use): no func_button within radius ${radius} of (${st.near.x},${st.near.y},${st.near.z})`);
+        }
+      }
+    }
+
+    const mode = String(sc?.verificationMode || "ASSERTED").toUpperCase();
+    if (mode === "NEEDS_VISUAL_CHECK") {
+      if (captureCount === 0 && !String(sc?.visualCheckReason || "").trim()) {
+        stepErrors.push(`${scId}: NEEDS_VISUAL_CHECK scenario must include a 'capture' step or non-empty 'visualCheckReason'`);
+      }
+    } else if (assertionCount === 0) {
+      stepErrors.push(`${scId}: scenario has 0 assertion steps (existence/use-only scenario is rejected as false-PASS; add assert_* steps or mark verificationMode='NEEDS_VISUAL_CHECK')`);
+    }
+  }
+
+  for (const sk of plan?.skipped || []) {
+    const id = sk?.componentId;
+    if (!id) continue;
+    if (!allIds.has(id)) {
+      unknownComponentIds.push(id);
+      continue;
+    }
+    const reason = String(sk.reason || "").trim();
+    if (!reason) invalidSkipReasons.push(id);
+    else skipped.set(id, reason);
+  }
+
+  const missingComponentIds = [...allIds].filter((id) => !covered.has(id) && !skipped.has(id));
+  const ok =
+    missingComponentIds.length === 0 &&
+    invalidSkipReasons.length === 0 &&
+    unknownComponentIds.length === 0 &&
+    stepErrors.length === 0;
+
+  return {
+    schema: "source1-e2e-plan-coverage-v1",
+    ok,
+    totalComponents: allIds.size,
+    coveredCount: covered.size,
+    skippedCount: skipped.size,
+    missingComponentIds,
+    invalidSkipReasons,
+    unknownComponentIds: [...new Set(unknownComponentIds)],
+    stepErrors,
   };
 }
