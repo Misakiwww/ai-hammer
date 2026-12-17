@@ -72,6 +72,7 @@ test("evaluateLocalizedSign, evaluateOfflineViewport, and classifyScriptAndMecha
     imageBase64: TINY_PNG_B64,
     originalText: "Artifact Room",
     localizedText: "神器库",
+    apiBase: "https://example.invalid/v1",
     apiKey: "test-ephemeral-key",
     fetchImpl: mockFetch,
   });
@@ -80,6 +81,7 @@ test("evaluateLocalizedSign, evaluateOfflineViewport, and classifyScriptAndMecha
   const vp = await evaluateOfflineViewport({
     imageBase64: TINY_PNG_B64,
     sceneContext: "courtyard",
+    apiBase: "https://example.invalid/v1",
     apiKey: "test-ephemeral-key",
     fetchImpl: mockFetch,
   });
@@ -88,6 +90,7 @@ test("evaluateLocalizedSign, evaluateOfflineViewport, and classifyScriptAndMecha
   const risk = await classifyScriptAndMechanismRisk({
     scriptName: "mcdz_items.nut",
     sourceText: 'Entities.CreateByClassname("env_explosion")',
+    apiBase: "https://example.invalid/v1",
     apiKey: "test-ephemeral-key",
     fetchImpl: mockFetch,
   });

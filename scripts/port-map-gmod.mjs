@@ -31,6 +31,7 @@ import {
   discoverArtifactsAndAnchors,
   generateRuntimeMapConfigLua,
 } from "../src/source-artifact-runtime.mjs";
+import { discoverSteamLibraries } from "../src/steam-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -151,10 +152,15 @@ function main() {
     fs.writeFileSync(luaOut, luaGen.luaText || luaGen.lua || "", "utf8");
     const syncedRuntime = [];
     if (args.syncGmod) {
-      for (const root of [
-        "F:\\SteamLibrary\\steamapps\\common\\GarrysMod\\garrysmod\\addons\\ai_hammer_runtime\\lua\\autorun\\server",
-        "E:\\SteamLibrary\\steamapps\\common\\GarrysMod\\garrysmod\\addons\\ai_hammer_runtime\\lua\\autorun\\server",
-      ]) {
+      const runtimeDirs = new Set(
+        discoverSteamLibraries().map((lib) =>
+          path.join(lib, "steamapps", "common", "GarrysMod", "garrysmod", "addons", "ai_hammer_runtime", "lua", "autorun", "server"),
+        ),
+      );
+      if (process.env.GMOD_ROOT) {
+        runtimeDirs.add(path.join(process.env.GMOD_ROOT, "garrysmod", "addons", "ai_hammer_runtime", "lua", "autorun", "server"));
+      }
+      for (const root of runtimeDirs) {
         if (fs.existsSync(root)) {
           const dst = path.join(root, `ai_hammer_map_${mapName}.lua`);
           fs.copyFileSync(luaOut, dst);

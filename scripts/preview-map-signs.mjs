@@ -17,6 +17,7 @@ function parseArgs(argv) {
   const args = {};
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--map" && argv[i + 1]) args.map = argv[++i];
+    else if (argv[i] === "--map-dir" && argv[i + 1]) args.mapDir = argv[++i];
   }
   return args;
 }
@@ -58,13 +59,15 @@ function suggestTranslation(rawText, glossary) {
 }
 
 function main() {
-  const { map } = parseArgs(process.argv);
+  const { map, mapDir: mapDirArg } = parseArgs(process.argv);
   if (!map) {
-    console.error("Usage: node preview-map-signs.mjs --map <mapName>");
+    console.error("Usage: node preview-map-signs.mjs --map <mapName> [--map-dir <dir>]");
     process.exit(1);
   }
   const glossary = JSON.parse(fs.readFileSync(GLOSSARY_PATH, "utf8"));
-  const mapDir = path.join(WORKSPACE_ROOT, "Ported-Maps", map);
+  const mapDir = mapDirArg
+    ? path.resolve(mapDirArg)
+    : path.join(process.env.AI_HAMMER_PORTED_ROOT || path.join(WORKSPACE_ROOT, "Ported-Maps"), map);
   const vmfPath = fs.existsSync(path.join(mapDir, `${map}.vmf`))
     ? path.join(mapDir, `${map}.vmf`)
     : path.join(mapDir, `${map}.decompiled.vmf`);

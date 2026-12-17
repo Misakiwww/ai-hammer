@@ -15,7 +15,10 @@ import { discoverSteamLibraries, resolveCsgoLegacyDir, resolveSteamCommonRoot } 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_ROOT = path.resolve(__dirname, "..", "..", "..");
-const PORTED_ROOT = path.join(WORKSPACE_ROOT, "Ported-Maps");
+const portedRootArgIdx = process.argv.indexOf("--ported-root");
+const PORTED_ROOT = portedRootArgIdx >= 0 && process.argv[portedRootArgIdx + 1]
+  ? path.resolve(process.argv[portedRootArgIdx + 1])
+  : (process.env.AI_HAMMER_PORTED_ROOT ? path.resolve(process.env.AI_HAMMER_PORTED_ROOT) : path.join(WORKSPACE_ROOT, "Ported-Maps"));
 
 const SKY_SUFFIXES = ["up", "dn", "lf", "rt", "ft", "bk"];
 const IGNORE_TOOL_PREFIXES = ["tools/"];

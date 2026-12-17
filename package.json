@@ -17,6 +17,9 @@
   "files": [
     "bin/",
     "src/",
+    "scripts/",
+    "data/",
+    "runtime/",
     "docs/",
     "examples/",
     "LICENSE",

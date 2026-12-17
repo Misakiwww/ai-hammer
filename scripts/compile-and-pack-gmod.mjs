@@ -16,6 +16,7 @@ import {
   prepareGmodCompileDir,
   writePackListFile,
 } from "../src/source-porting-pipeline.mjs";
+import { discoverSteamLibraries, resolveGameSubpath } from "../src/steam-paths.mjs";
 
 function parseArgs(argv) {
   const args = { onlyents: false, compress: true, syncGmod: false };
@@ -52,10 +53,9 @@ function main() {
   const mapDir = path.resolve(args.mapDir);
   const assetsDir = path.join(mapDir, "assets");
   const compileDir = path.resolve(args.compileDir || path.join(mapDir, "_compile_gmod"));
-  const gmodRoot = args.gmodRoot || "F:\\SteamLibrary\\steamapps\\common\\GarrysMod";
-  const cssRoot = args.cssRoot || (fs.existsSync("E:\\SteamLibrary\\steamapps\\common\\Counter-Strike Source")
-    ? "E:\\SteamLibrary\\steamapps\\common\\Counter-Strike Source"
-    : null);
+  const gmodRoot = args.gmodRoot || process.env.GMOD_ROOT || resolveGameSubpath("GarrysMod");
+  const detectedCss = resolveGameSubpath("Counter-Strike Source");
+  const cssRoot = args.cssRoot || process.env.CSS_ROOT || (fs.existsSync(detectedCss) ? detectedCss : null);
   const binDir = path.join(gmodRoot, "bin");
 
   const srcVmf = path.join(mapDir, `${args.mapName}.vmf`);
@@ -106,7 +106,11 @@ function main() {
   fs.copyFileSync(packedBsp, finalBsp);
   const synced = [];
   if (args.syncGmod) {
-    for (const root of ["F:\\SteamLibrary\\steamapps\\common\\GarrysMod\\garrysmod\\maps", "E:\\SteamLibrary\\steamapps\\common\\GarrysMod\\garrysmod\\maps"]) {
+    const mapDirs = new Set([
+      path.join(gmodRoot, "garrysmod", "maps"),
+      ...discoverSteamLibraries().map((lib) => path.join(lib, "steamapps", "common", "GarrysMod", "garrysmod", "maps")),
+    ]);
+    for (const root of mapDirs) {
       if (fs.existsSync(root)) {
         const dst = path.join(root, `${args.mapName}.bsp`);
         fs.copyFileSync(packedBsp, dst);

@@ -13,7 +13,7 @@
 
 import fs from "node:fs";
 
-export const DEFAULT_DECISION_API_BASE = "https://api.mikoyoinnight.uk/v1";
+export const DEFAULT_DECISION_API_BASE = "";
 export const DEFAULT_DECISION_MODEL = "gemini-decision-1";
 
 function resolveGateConfig(overrides = {}) {
@@ -70,8 +70,8 @@ export async function evaluateLocalizedSign({
   fetchImpl = fetch,
 } = {}) {
   const cfg = resolveGateConfig({ apiBase, apiKey, model });
-  if (!cfg.apiKey) {
-    return { skipped: true, ok: true, gate: "SKIPPED", reason: "DECISION_API_KEY not set" };
+  if (!cfg.apiBase || !cfg.apiKey) {
+    return { skipped: true, ok: true, gate: "SKIPPED", reason: !cfg.apiBase ? "DECISION_API_BASE not set" : "DECISION_API_KEY not set" };
   }
   const b64 = imageBase64 || (imagePath ? fs.readFileSync(imagePath).toString("base64") : "");
   const input = [
@@ -125,8 +125,8 @@ export async function evaluateOfflineViewport({
   fetchImpl = fetch,
 } = {}) {
   const cfg = resolveGateConfig({ apiBase, apiKey, model });
-  if (!cfg.apiKey) {
-    return { skipped: true, ok: true, gate: "SKIPPED", reason: "DECISION_API_KEY not set" };
+  if (!cfg.apiBase || !cfg.apiKey) {
+    return { skipped: true, ok: true, gate: "SKIPPED", reason: !cfg.apiBase ? "DECISION_API_BASE not set" : "DECISION_API_KEY not set" };
   }
   const b64 = imageBase64 || (imagePath ? fs.readFileSync(imagePath).toString("base64") : "");
   if (!b64) {
@@ -172,8 +172,8 @@ export async function classifyScriptAndMechanismRisk({
   fetchImpl = fetch,
 } = {}) {
   const cfg = resolveGateConfig({ apiBase, apiKey, model });
-  if (!cfg.apiKey) {
-    return { skipped: true, ok: true, gate: "SKIPPED", reason: "DECISION_API_KEY not set" };
+  if (!cfg.apiBase || !cfg.apiKey) {
+    return { skipped: true, ok: true, gate: "SKIPPED", reason: !cfg.apiBase ? "DECISION_API_BASE not set" : "DECISION_API_KEY not set" };
   }
   const data = await postDecision({
     ...cfg,

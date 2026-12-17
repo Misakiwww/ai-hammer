@@ -124,16 +124,33 @@ export function decompressSourceLzma(buffer) {
   stdHeader.writeBigUInt64LE(BigInt(actualSize), 5);
   const stdPayload = Buffer.concat([stdHeader, buffer.subarray(17, 17 + lzmaSize)]);
 
-  // Decode via system python's stdlib lzma (zero npm dependency)
-  const py = spawnSync(
-    "python",
-    ["-c", "import sys, lzma; sys.stdout.buffer.write(lzma.decompress(sys.stdin.buffer.read()))"],
-    { input: stdPayload, maxBuffer: Math.max(actualSize + 1024, 32 * 1024 * 1024) }
-  );
-  if (py.status !== 0 || !py.stdout || py.stdout.length !== actualSize) {
+  // Decode via system python's stdlib lzma (zero npm dependency).
+  // Use LZMADecompressor(FORMAT_ALONE) with max_length so both Valve BSP lumps
+  // and Python-compressed FORMAT_ALONE streams (with EOPM) decode reliably across liblzma versions.
+  const pyCode = [
+    "import sys, lzma",
+    "raw = sys.stdin.buffer.read()",
+    "d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)",
+    `out = d.decompress(raw, max_length=${actualSize})`,
+    "sys.stdout.buffer.write(out)",
+  ].join("; ");
+  let py = null;
+  for (const bin of ["python", "python3"]) {
+    const res = spawnSync(
+      bin,
+      ["-c", pyCode],
+      { input: stdPayload, maxBuffer: Math.max(actualSize + 1024, 32 * 1024 * 1024) }
+    );
+    if (!res.error) {
+      py = res;
+      if (res.status === 0 && res.stdout && res.stdout.length === actualSize) break;
+    }
+  }
+  if (!py || py.status !== 0 || !py.stdout || py.stdout.length !== actualSize) {
+    const stderr = py?.stderr ? String(py.stderr).trim().slice(0, 160) : "";
     return {
       ok: false,
-      error: `LZMA_DECOMPRESS_FAILED (status=${py.status}, got=${py.stdout?.length ?? 0}, expected=${actualSize})`,
+      error: `LZMA_DECOMPRESS_FAILED (status=${py?.status ?? "ENOENT"}, got=${py?.stdout?.length ?? 0}, expected=${actualSize}${stderr ? `, stderr=${stderr}` : ""})`,
       data: null,
     };
   }

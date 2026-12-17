@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {existsSync,mkdtempSync,mkdirSync,readFileSync,readdirSync,rmSync,writeFileSync}
  from "node:fs";
+import {tmpdir} from "node:os";
 import {join,resolve} from "node:path";
 import {digest,parseVmf,VmfError} from "../src/vmf-lossless.mjs";
 import {HAMMER_CHECK_CATALOG,inspectMap,autoFixMap,parsePointfile,parsePortalFile}
@@ -15,8 +16,7 @@ const residential=readFileSync(join(fixtures,"residential-living.vmf"));
 const house=readFileSync(join(fixtures,"complex-modern-house-v3.vmf"));
 const prtFile=readFileSync(join(fixtures,"compiled/complex-modern-house-v3.prt"));
 
-const tmpRoot=join(root,"tmp");
-mkdirSync(tmpRoot,{recursive:true});
+const tmpRoot=mkdtempSync(join(tmpdir(),"ai-hammer-core-insp-"));
 const scratchPrefix="hb046-core-"+process.pid+"-";
 const scratch=()=>mkdtempSync(join(tmpRoot,scratchPrefix));
 const codes=report=>report.issues.map(issue=>issue.code);
