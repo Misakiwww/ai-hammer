@@ -84,6 +84,16 @@ export {AssetRegistry, ASSETS_SCHEMA, CANONICAL_MODEL_ORIENTATIONS,
   CURATED_PALETTES, createAssetRegistry} from "./core/assets.mjs";
 export {HAMMER_CHECK_CATALOG} from "./core/inspector.mjs";
 export {COMPILE_PRESETS} from "./core/compiler.mjs";
+export {
+  CSGO_DEAD_PAK_EXTENSIONS,
+  CSGO_DEAD_PAK_PREFIXES,
+  auditUncompressedBspLightingAndEntities,
+  collectCleanPackEntries,
+  isCsgoDeadPakAsset,
+  packAndCompressBsp,
+  prepareGmodCompileDir,
+  writePackListFile,
+} from "./source-porting-pipeline.mjs";
 
 /**
  * The software's own one-screen description: what it can do, which kernels and

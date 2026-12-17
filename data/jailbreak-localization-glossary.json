@@ -1,0 +1,113 @@
+{
+  "schema": "ai-hammer-jailbreak-glossary-v1",
+  "description": "国内 CS:S / GMod 越狱模式地图标牌与文本汉化词库及风格规范（持续由人工预审扩充）",
+  "styleRules": [
+    "禁用机翻/翻译腔（如「命运随机淘汰」「障碍物课程」「武器储藏室」），优先使用国内越狱老玩家一眼秒懂的简称与黑话。",
+    "标牌字体、描边、质感与色板必须贴合地图本身主题（如乐高/像素/工业/现代科幻各自匹配原版视觉风格）。",
+    "每张图打包进 BSP 之前必须先生成「原英文 vs 拟用中文+样稿预览」供人工拍板，未确认不打包。"
+  ],
+  "bannedTranslationese": [
+    "命运随机淘汰",
+    "随机命运淘汰",
+    "障碍物课程",
+    "武器储藏室",
+    "生命值恢复站",
+    "死斗竞技场",
+    "死亡奔跑",
+    "跳跃竞赛",
+    "枪支投掷"
+  ],
+  "patterns": [
+    {
+      "regex": "^(@+\\s*)?explode\\s+in\\s+(\\d+)\\s*sec(?:s|onds?)?$",
+      "replace": "$1自爆倒计时 $2 秒"
+    },
+    {
+      "regex": "^(@+\\s*)?explode!+$",
+      "replace": "$1轰！！炸了！"
+    },
+    {
+      "regex": "^(.+?)\\s+start(?:s|ing)?\\s+in\\s+(\\d+)\\s*sec(?:s|onds?)?$",
+      "replace": "{term:$1} $2 秒后开始"
+    },
+    {
+      "regex": "^(.+?)\\s+open(?:s|ing)?\\s+in\\s+(\\d+)\\s*sec(?:s|onds?)?$",
+      "replace": "{term:$1} $2 秒后开启"
+    },
+    {
+      "regex": "^(\\d+)\\s*sec(?:s|onds?)?\\s+(?:left|remaining)$",
+      "replace": "还剩 $1 秒"
+    }
+  ],
+  "terms": {
+    "couchgame": "抢沙发",
+    "couch game": "抢沙发",
+    "armory": "枪房",
+    "armoury": "枪房",
+    "gun room": "枪房",
+    "first aid": "医务室",
+    "medic": "医务室",
+    "infirmary": "医务室",
+    "heal": "回血",
+    "cells": "牢房",
+    "cell": "牢房",
+    "jail": "监狱",
+    "vip": "VIP房",
+    "secret": "暗道",
+    "vent": "管道",
+    "climb": "攀岩",
+    "kz": "跳跳乐",
+    "bhop": "连跳",
+    "bunnyhop": "连跳",
+    "surf": "滑翔",
+    "obstacle": "障碍赛",
+    "deathrun": "死跑",
+    "roulette": "大转盘",
+    "russian roulette": "俄罗斯轮盘",
+    "race": "赛跑",
+    "soccer": "足球场",
+    "football": "足球场",
+    "basketball": "篮球场",
+    "pool": "泳池",
+    "diving": "跳水",
+    "disco": "蹦迪房",
+    "music": "点歌台",
+    "knife": "拼刀房",
+    "knife arena": "拼刀房",
+    "deagle": "沙鹰对决",
+    "awp": "大狙房",
+    "gun toss": "扔枪",
+    "jump contest": "跳远",
+    "jump rope": "跳绳",
+    "sweeper": "大摆锤",
+    "four corners": "四角",
+    "4 corners": "四角",
+    "trivia": "抢答",
+    "quiz": "答题",
+    "lava": "岩浆房",
+    "maze": "迷宫",
+    "colors": "踩颜色",
+    "musical chairs": "抢椅子",
+    "simon says": "模仿秀",
+    "fall game": "踩方块",
+    "spleef": "挖方块",
+    "hide and seek": "躲猫猫",
+    "dodgeball": "躲避球",
+    "boxing": "拳击台",
+    "kitchen": "食堂",
+    "cafeteria": "食堂",
+    "library": "图书馆",
+    "theater": "影院",
+    "open cells": "开牢门",
+    "close cells": "关牢门",
+    "start": "开始",
+    "stop": "停止",
+    "reset": "重置",
+    "easy": "简单",
+    "medium": "普通",
+    "hard": "困难",
+    "extreme": "地狱",
+    "warning": "警告",
+    "danger": "危险"
+  }
+}

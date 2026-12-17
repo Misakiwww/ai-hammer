@@ -110,4 +110,20 @@ export function resolveWorkshopDir(appId, opts = {}) {
   return `${base}/steamapps/workshop/content/${appId}`;
 }
 
+/**
+ * Resolve the actual CS:GO Legacy installation directory (containing `csgo/pak01_dir.vpk`),
+ * checking both `csgo legacy` and `Counter-Strike Global Offensive` across all Steam libraries.
+ */
+export function resolveCsgoLegacyDir(opts = {}) {
+  const libs = discoverSteamLibraries(opts);
+  for (const lib of libs) {
+    const common = `${lib}/steamapps/common`;
+    for (const dirName of ["csgo legacy", "Counter-Strike Global Offensive"]) {
+      const candidate = `${common}/${dirName}`;
+      if (existsSync(join(candidate, "csgo", "pak01_dir.vpk"))) return candidate;
+    }
+  }
+  return null;
+}
+
 export { resolve };

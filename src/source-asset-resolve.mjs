@@ -74,7 +74,7 @@ export function createAssetSource(spec){
   if(typeof spec.indexPath!=="string"||!spec.indexPath.toLowerCase().endsWith("_dir.vpk"))
    fail("SOURCE_VPK","A VPK source needs a *_dir.vpk index");
   return {id,kind,indexPath:spec.indexPath,
-   available:Boolean(ordinaryFile(spec.indexPath,12*1024*1024))};
+   available:Boolean(ordinaryFile(spec.indexPath,32*1024*1024))};
  }
  if(kind==="gma"){
   if(typeof spec.file!=="string"||!spec.file.toLowerCase().endsWith(".gma"))

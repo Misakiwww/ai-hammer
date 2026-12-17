@@ -1,6 +1,6 @@
 {
   "name": "ai-hammer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Zero-dependency, AI-native Source 1 map editor engine and MCP server with binary ground truth, CSG geometry, spatial invariants, and 2D/3D viewport inspection.",
   "type": "module",
   "license": "MIT",

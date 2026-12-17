@@ -128,9 +128,322 @@ export const CSGO_MODEL_REMAP = Object.freeze({
   "models/props/de_nuke/hr_nuke/nuke_light_fixture/nuke_light_fixture.mdl": "models/props_c17/light_cagelight02_on.mdl",
   "models/props/de_dust/hr_dust/dust_soccerball/dust_soccer_ball001.mdl": "models/props_phx/misc/soccerball.mdl",
   "models/props/coop_cementplant/coop_shelf/coop_shelf.mdl": "models/props_c17/shelfunit01a.mdl",
+  "models/props/coop_cementplant/coop_bunk_bed/coop_bunk_bed.mdl": "models/props/de_inferno/bed.mdl",
+  "models/props/de_inferno/hr_i/bench/bench.mdl": "models/props_c17/bench01a.mdl",
+  "models/props/de_nuke/hr_nuke/metal_ladder_001/metal_ladder_001_64.mdl": "models/props_c17/metalladder002.mdl",
+  "models/props/de_nuke/hr_nuke/metal_ladder_001/metal_ladder_001_128.mdl": "models/props_c17/metalladder002.mdl",
+  "models/props/de_nuke/hr_nuke/metal_ladder_001/metal_ladder_001_256.mdl": "models/props_c17/metalladder002.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_office_desk/nuke_conference_table.mdl": "models/props/cs_office/table_meeting.mdl",
+  "models/props/de_nuke/hr_nuke/web_joist_001/web_joist_001_large_128.mdl": "models/props_c17/truss02a.mdl",
+  "models/props/de_nuke/hr_nuke/web_joist_001/web_joist_001_large_256.mdl": "models/props_c17/truss02a.mdl",
+  "models/props_interiors/stove03_industrial.mdl": "models/props_c17/furniturestove001a.mdl",
   "models/props_office/desk_01.mdl": "models/props/cs_office/table_meeting.mdl",
   "models/player/ctm_st6_vest.mdl": "models/items/item_item_crate.mdl",
 });
+
+/**
+ * CS:GO-only 3D skybox dome/backdrop models that have no CS:S/GMod equivalent
+ * and are replaced cleanly by a real 6-face HD skybox.
+ */
+export const CSGO_REMOVE_SKYBOX_MODELS = Object.freeze(new Set([
+  "models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_skydome_001.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_skydome_002.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_skydome_003.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_skybox_buildings/nuke_skybox_silo.mdl",
+  "models/props/de_nuke/hr_nuke/nuke_skybox_buildings/nuke_skybox_warehouse02.mdl",
+]));
+
+/**
+ * Local orientation & pivot compensation when remapping a CS:GO viewmodel (`v_*`)
+ * display prop to a CS:S/GMod worldmodel (`w_*`).
+ * Viewmodels hang below their camera origin (Z ~ -6..-12) and carry a first-person
+ * yaw/roll bias; worldmodels are centered around Z=0 with barrel along +X.
+ */
+export const WEAPON_VIEW_TO_WORLD_COMP = Object.freeze({
+  default: { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_rif_ak47.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_rif_m4a1.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_rif_m4a1_s.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_rif_aug.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_rif_sg556.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_smg_p90.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -5 },
+  "models/weapons/v_snip_awp.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -6 },
+  "models/weapons/v_pist_deagle.mdl": { pitchDelta: 0, yawDelta: 0, rollDelta: 0, zOffset: -4 },
+});
+
+function parseVec3(str) {
+  const parts = String(str || "0 0 0").trim().split(/\s+/).map(Number);
+  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+}
+
+function fmtVec3([x, y, z]) {
+  const f = (n) => Number(n.toFixed(3));
+  return `${f(x)} ${f(y)} ${f(z)}`;
+}
+
+/**
+ * Rotate a local vector [lx, ly, lz] by Source Engine Euler angles (pitch, yaw, roll) in degrees.
+ * Source convention: forward=+X, left=+Y, up=+Z; rotation order Rz(yaw) * Ry(pitch) * Rx(roll).
+ */
+export function rotateSourceEuler(vec, anglesStr) {
+  const [pitchDeg, yawDeg, rollDeg] = parseVec3(anglesStr);
+  const p = (pitchDeg * Math.PI) / 180;
+  const y = (yawDeg * Math.PI) / 180;
+  const r = (rollDeg * Math.PI) / 180;
+  const sp = Math.sin(p), cp = Math.cos(p);
+  const sy = Math.sin(y), cy = Math.cos(y);
+  const sr = Math.sin(r), cr = Math.cos(r);
+  const [lx, ly, lz] = vec;
+  // Exact right-handed Source Engine basis vectors (forward=+X, left=+Y, up=+Z):
+  // At yaw=0: forward=(1,0,0), left=(0,1,0), up=(0,0,1). At yaw=+90: forward=(0,1,0), left=(-1,0,0).
+  const fx = cp * cy, fy = cp * sy, fz = -sp;
+  const leftX = sr * sp * cy - cr * sy;
+  const leftY = sr * sp * sy + cr * cy;
+  const leftZ = sr * cp;
+  const ux = cr * sp * cy + sr * sy;
+  const uy = cr * sp * sy - sr * cy;
+  const uz = cr * cp;
+  return [
+    lx * fx + ly * leftX + lz * ux,
+    lx * fy + ly * leftY + lz * uy,
+    lx * fz + ly * leftZ + lz * uz,
+  ];
+}
+
+/**
+ * Universal 2-case CS:GO `TOOLS/TOOLSGRENADECLIP` brush normalizer for CS:S/GMod:
+ *  - Pure overhead horizontal `TOOLS/TOOLSGRENADECLIP` slab (`dx>=256, dy>=256, dz<=128, minZ>0`) -> `TOOLS/TOOLSSKYBOX`
+ *    (seals the map with 0 leaks, keeps vvis portalclusters minimal, and emits 100% `light_environment` sunlight!).
+ *  - Vertical, underground, or mixed-material solids with `TOOLS/TOOLSGRENADECLIP` backfaces -> `TOOLS/TOOLSNODRAW`
+ *    (seals world geometry without `Bad detail brush side` or opaque magenta faces!).
+ */
+export function normalizeCsgoGrenadeClipBrushes(vmfText) {
+  let pureClipSolids = 0;
+  let mixedNodrawSolids = 0;
+  const out = String(vmfText || "").replace(
+    /(\tsolid\r?\n\t\{[\s\S]*?\r?\n\t\})/g,
+    (solidBlock) => {
+      if (!/tools\/toolsgrenadeclip/i.test(solidBlock)) return solidBlock;
+      const mats = [...new Set([...solidBlock.matchAll(/"material"\s+"([^"]+)"/gi)].map((m) => m[1].toUpperCase()))];
+      if (mats.length === 1 && mats[0] === "TOOLS/TOOLSGRENADECLIP") {
+        // Convert wide overhead horizontal clip slabs (e.g. courtyard grenade ceiling)
+        // to TOOLS/TOOLSSKYBOX so they seal with 0 leaks AND pass 100% VRAD sunlight.
+        const pts = [...solidBlock.matchAll(/\(([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\)/g)].map((p) => p.slice(1).map(Number));
+        if (pts.length >= 3) {
+          const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]), zs = pts.map((p) => p[2]);
+          const dx = Math.max(...xs) - Math.min(...xs);
+          const dy = Math.max(...ys) - Math.min(...ys);
+          const dz = Math.max(...zs) - Math.min(...zs);
+          const minZ = Math.min(...zs);
+          if (dx >= 256 && dy >= 256 && dz <= 128 && minZ > 0) {
+            pureClipSolids++;
+            return solidBlock.replace(/tools\/toolsgrenadeclip/gi, "TOOLS/TOOLSSKYBOX");
+          }
+        }
+      }
+      mixedNodrawSolids++;
+      return solidBlock.replace(/tools\/toolsgrenadeclip/gi, "TOOLS/TOOLSNODRAW");
+    }
+  );
+  return { vmfText: out, pureClipSolids, mixedNodrawSolids };
+}
+
+/**
+ * Exact 3D bounding-box center alignment when replacing `origBox` ({hmin, hmax})
+ * with `targetBox` ({hmin, hmax}) at (anglesStr, originStr).
+ * Uses pure center-to-center alignment in local model space (rotated by exact Source Euler)
+ * so weapons stay centered on their display boards and never sink into walls.
+ */
+export function computeBboxAlignedPlacement({ origBox, targetBox, anglesStr, originStr, isViewToWorld = false }) {
+  if (!origBox || !targetBox) return { compensated: false, angles: anglesStr, origin: originStr };
+  const origCtr = [0, 1, 2].map((i) => (origBox.hmin[i] + origBox.hmax[i]) / 2);
+  const tgtCtr = [0, 1, 2].map((i) => (targetBox.hmin[i] + targetBox.hmax[i]) / 2);
+  // For CS:GO v_* -> CS:S w_* weapon replacements:
+  // CS:S w_* models render their VVD mesh with entity +X center at -tgtCtr[0] (inverted relative to MDL hull_min/max),
+  // whereas CS:GO v_* viewmodels center at +origCtr[0]. Thus deltaLocal[0] = origCtr[0] - (-tgtCtr[0]).
+  const deltaLocal = [
+    isViewToWorld ? (origCtr[0] + tgtCtr[0]) : (origCtr[0] - tgtCtr[0]),
+    origCtr[1] - tgtCtr[1],
+    origCtr[2] - tgtCtr[2],
+  ];
+  // For CS:GO viewmodels (v_*) placed with yaw=90 (barrel +Y, camera right = +X outward),
+  // CS:GO viewmodels have a ~6u right-side offset; pull thin w_* out along -Y only when origCtr[1] < 0 and yaw is ~90.
+  if (isViewToWorld) {
+    const [, yawDeg] = parseVec3(anglesStr);
+    const normYaw = ((yawDeg % 360) + 360) % 360;
+    const origThickY = origBox.hmax[1] - origBox.hmin[1];
+    const tgtThickY = targetBox.hmax[1] - targetBox.hmin[1];
+    if (origThickY > tgtThickY * 2 && Math.abs(normYaw - 90) < 15) {
+      deltaLocal[1] = -Math.abs(origBox.hmin[1] - targetBox.hmin[1]);
+    }
+  }
+  const deltaWorld = rotateSourceEuler(deltaLocal, anglesStr);
+  const [ox, oy, oz] = parseVec3(originStr);
+  const [p, y, r] = parseVec3(anglesStr);
+  const np = Math.abs(p) < 5 ? 0 : p;
+  const nr = Math.abs(r) < 5 ? 0 : r;
+  return {
+    compensated: true,
+    angles: fmtVec3([np, ((y % 360) + 360) % 360, nr]),
+    origin: fmtVec3([ox + deltaWorld[0], oy + deltaWorld[1], oz + deltaWorld[2]]),
+    deltaLocal,
+    deltaWorld,
+  };
+}
+
+/**
+ * Calibrate CS:GO light_environment & env_tonemap_controller brightness for CS:S/GMod VRAD.
+ * Compensates for missing CS:GO env_cascade_light & linear sRGB exposure clamping.
+ */
+export function calibrateCsgoLightingForGmod(vmfText, {
+  lightScale = 1.45,
+  ambientScale = 1.65,
+  minExposure = 1.0,
+  maxExposure = 1.8,
+} = {}) {
+  let out = String(vmfText || "");
+  let lightAdjusted = 0;
+  let tonemapAdjusted = 0;
+
+  // Boost light_environment _light and _ambient intensity (4th numeric token)
+  out = out.replace(
+    /("_(?:light|ambient)"\s+")(\d+)\s+(\d+)\s+(\d+)\s+(\d+)(")/gi,
+    (full, pre, r, g, b, intensity, suf) => {
+      const isAmb = pre.toLowerCase().includes("ambient");
+      const factor = isAmb ? ambientScale : lightScale;
+      const nextInt = Math.min(2000, Math.round(Number(intensity) * factor));
+      if (nextInt === Number(intensity)) return full;
+      lightAdjusted++;
+      return `${pre}${r} ${g} ${b} ${nextInt}${suf}`;
+    }
+  );
+
+  // Relax env_tonemap_controller SetAutoExposureMin / SetAutoExposureMax in IO outputs
+  out = out.replace(/(SetAutoExposureMin[,|\x1b])([0-9.]+)/gi, (m, pre, val) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n < minExposure) {
+      tonemapAdjusted++;
+      return `${pre}${minExposure}`;
+    }
+    return m;
+  });
+  out = out.replace(/(SetAutoExposureMax[,|\x1b])([0-9.]+)/gi, (m, pre, val) => {
+    const n = Number(val);
+    if (Number.isFinite(n) && n < maxExposure) {
+      tonemapAdjusted++;
+      return `${pre}${maxExposure}`;
+    }
+    return m;
+  });
+
+  return { vmfText: out, lightAdjusted, tonemapAdjusted };
+}
+
+/**
+ * Normalize CS:GO 128-tick sub-tick IO windows (<= 25ms) for GMod 66-tick (15.15ms/tick):
+ *  - Widens bhop `AddOutput,targetname <active>@t1` -> `targetname <reset>@t2` windows
+ *    when `0 < t2 - t1 <= 0.025` to `t1 + 0.05` (~3.3 ticks) so `trigger_teleport` reliably catches standing players.
+ *  - Widens `Enable@t1` -> `Disable@t2` pulses when `0 < t2 - t1 <= 0.02` to `t1 + 0.05`.
+ *  - Normalizes BSPSrc string `Negated` values on `filter_*` entities to `"0"` / `"1"`.
+ */
+export function normalizeCsgoSubTickIoWindows(vmfText, { minWindowSec = 0.05 } = {}) {
+  let bhopWindowsWidened = 0;
+  let pulseWindowsWidened = 0;
+  let filterNegatedFixed = 0;
+
+  let out = String(vmfText || "").replace(
+    /("Negated"\s+)"(Allow entities that match criteria|Disallow entities that match criteria)"/gi,
+    (_, pre, val) => {
+      filterNegatedFixed++;
+      return `${pre}"${/^disallow/i.test(val) ? "1" : "0"}"`;
+    }
+  );
+
+  out = out.replace(/(connections\r?\n\t\{[\s\S]*?\r?\n\t\})/g, (connBlock) => {
+    const lines = connBlock.split(/\r?\n/);
+    const parsed = lines.map((line, idx) => {
+      const m = line.match(/^(\s*"(On[^"]+)"\s+")([^"]+)("\s*)$/i);
+      if (!m) return null;
+      const sep = m[3].includes("\x1b") ? "\x1b" : ",";
+      const parts = m[3].split(sep);
+      if (parts.length < 4) return null;
+      const delay = Number(parts[3]);
+      if (!Number.isFinite(delay)) return null;
+      return { idx, pre: m[1], out: m[2], sep, parts, suf: m[4], delay };
+    }).filter(Boolean);
+
+    let changed = false;
+    for (let i = 0; i < parsed.length; i++) {
+      for (let j = 0; j < parsed.length; j++) {
+        if (i === j) continue;
+        const a = parsed[i];
+        const b = parsed[j];
+        if (a.out.toLowerCase() !== b.out.toLowerCase()) continue;
+        if (a.parts[0].toLowerCase() !== b.parts[0].toLowerCase()) continue;
+        const diff = b.delay - a.delay;
+        if (diff <= 0 || diff > 0.025) continue;
+
+        const isBhopTargetname =
+          /^addoutput$/i.test(a.parts[1]) &&
+          /^addoutput$/i.test(b.parts[1]) &&
+          /^targetname\s+/i.test(a.parts[2]) &&
+          /^targetname\s+/i.test(b.parts[2]) &&
+          a.parts[2].toLowerCase() !== b.parts[2].toLowerCase();
+
+        const isEnableDisablePulse =
+          diff <= 0.02 &&
+          /^enable$/i.test(a.parts[1]) &&
+          /^disable$/i.test(b.parts[1]);
+
+        if (isBhopTargetname || isEnableDisablePulse) {
+          const nextDelay = Number((a.delay + minWindowSec).toFixed(3));
+          b.parts[3] = String(nextDelay);
+          b.delay = nextDelay;
+          lines[b.idx] = `${b.pre}${b.parts.join(b.sep)}${b.suf}`;
+          changed = true;
+          if (isBhopTargetname) bhopWindowsWidened++;
+          else pulseWindowsWidened++;
+        }
+      }
+    }
+    return changed ? lines.join("\n") : connBlock;
+  });
+
+  return { vmfText: out, bhopWindowsWidened, pulseWindowsWidened, filterNegatedFixed };
+}
+
+/**
+ * Compute compensated angles & origin for a remapped display weapon prop (`v_*` -> `w_*`),
+ * snapping near-axis pitch/roll drift (<5 deg) while preserving intentional mapper angles.
+ */
+export function computeWeaponPlacementCompensation(origModel, anglesStr, originStr, modelBoxes = null) {
+  const norm = String(origModel || "").trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+  if (!/models\/weapons\/v_[^/]+\.mdl$/.test(norm)) {
+    return { compensated: false, angles: anglesStr, origin: originStr };
+  }
+  const targetModel = CSGO_MODEL_REMAP[norm];
+  if (modelBoxes && targetModel && modelBoxes[norm] && modelBoxes[targetModel]) {
+    return computeBboxAlignedPlacement({
+      origBox: modelBoxes[norm],
+      targetBox: modelBoxes[targetModel],
+      anglesStr,
+      originStr,
+      isViewToWorld: true,
+    });
+  }
+  const comp = WEAPON_VIEW_TO_WORLD_COMP[norm] ?? WEAPON_VIEW_TO_WORLD_COMP.default;
+  const [p, y, r] = parseVec3(anglesStr);
+  const [ox, oy, oz] = parseVec3(originStr);
+  const np = Math.abs(p) < 5 ? 0 : p + comp.pitchDelta;
+  const ny = ((y + comp.yawDelta) % 360 + 360) % 360;
+  const nr = Math.abs(r) < 5 ? 0 : r + comp.rollDelta;
+  return {
+    compensated: true,
+    angles: fmtVec3([np, ny, nr]),
+    origin: fmtVec3([ox, oy, oz + comp.zOffset]),
+    comp,
+  };
+}
 
 export const CSGO_UNSUPPORTED_KEYVALUES = Object.freeze(new Set([
   "allowct",
@@ -454,8 +767,14 @@ export function migrateVmfCompatibility(vmfInput, {
   remapWeapons = true,
   stripUnsupportedKeyvalues = true,
   stripDeadCsgoInputs = true,
+  portedModels = null,
+  modelBoxes = null,
+  calibrateLighting = false,
   dryRun = false,
 } = {}) {
+  const portedSet = portedModels
+    ? new Set([...portedModels].map((p) => String(p).trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase()))
+    : new Set();
   const buf = vmfInput instanceof Uint8Array ? vmfInput : Buffer.from(String(vmfInput), "utf8");
   const parsed = parseVmf(buf);
   const text = parsed.text;
@@ -463,15 +782,19 @@ export function migrateVmfCompatibility(vmfInput, {
 
   const stats = {
     entitiesRemoved: 0,
+    skyboxPropsRemoved: 0,
     classesRemapped: 0,
     weaponsRemapped: 0,
+    weaponPlacementsCompensated: 0,
+    constrainedWeaponsRecorded: 0,
     ammoRemapped: 0,
     weaponsRemoved: 0,
     modelsRemapped: 0,
     keyvaluesStripped: 0,
     ioInputsStripped: 0,
   };
-  const luaBridgeHints = { vscripts: [], templateBrushSpawns: [] };
+  const luaBridgeHints = { vscripts: [], templateBrushSpawns: [], constrainedWeapons: [] };
+  const downgradeLedger = [];
 
   for (const ent of parsed.entities) {
     const pm = getPairMap(ent);
@@ -479,22 +802,61 @@ export function migrateVmfCompatibility(vmfInput, {
     const cls = (clsPair?.value ?? "").trim().toLowerCase();
     const id = pm.get("id")?.value ?? "";
     const targetname = (pm.get("targetname")?.value ?? "").trim();
+    const rawModelVal = (pm.get("model")?.value ?? "").trim();
+    const normEntModel = rawModelVal.replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
 
     const vs = pm.get("vscripts")?.value?.trim();
     if (vs) {
       luaBridgeHints.vscripts.push({ id, classname: cls, targetname, scripts: vs.split(/\s+/).filter(Boolean) });
     }
 
-    // 1. Remove CS:GO-only entity classes or unsupported weapon entities
-    if (stripUnsupportedEntities && isRemovedClassname(cls)) {
+    // 1. Remove CS:GO-only entity classes, unsupported weapon entities, or unported CS:GO-only 3D skydome props
+    if (stripUnsupportedEntities && (isRemovedClassname(cls) || (CSGO_REMOVE_SKYBOX_MODELS.has(normEntModel) && !portedSet.has(normEntModel)))) {
       let start = ent.span[0];
       let end = ent.span[1];
       while (end < text.length && (text[end] === "\r" || text[end] === "\n")) end++;
       edits.push({ start, end, replacement: "" });
-      if (CSGO_REMOVE_WEAPONS.has(cls)) stats.weaponsRemoved++;
-      else stats.entitiesRemoved++;
+      if (CSGO_REMOVE_SKYBOX_MODELS.has(normEntModel)) {
+        stats.skyboxPropsRemoved++;
+        downgradeLedger.push({
+          kind: "skybox_prop_removed",
+          id,
+          from: normEntModel,
+          to: "6-face HD skybox",
+          origin: pm.get("origin")?.value ?? "",
+        });
+      } else if (CSGO_REMOVE_WEAPONS.has(cls)) {
+        stats.weaponsRemoved++;
+      } else {
+        stats.entitiesRemoved++;
+      }
       continue;
     }
+
+    // Record ground / armory / outdoor weapon_* entities that rely on original placement/angles
+    if (cls.startsWith("weapon_") && !CSGO_REMOVE_WEAPONS.has(cls)) {
+      const targetCls = remapWeapons && Object.hasOwn(CSGO_WEAPON_REMAP, cls) ? CSGO_WEAPON_REMAP[cls] : cls;
+      const sf = Number(pm.get("spawnflags")?.value ?? 0);
+      const ang = (pm.get("angles")?.value ?? "0 0 0").trim();
+      const org = (pm.get("origin")?.value ?? "").trim();
+      if ((sf & 1) !== 0 || (ang && ang !== "0 0 0")) {
+        luaBridgeHints.constrainedWeapons.push({
+          id,
+          classname: targetCls,
+          originalClassname: cls,
+          targetname,
+          origin: org,
+          angles: ang,
+          spawnflags: sf,
+        });
+        stats.constrainedWeaponsRecorded++;
+      }
+    }
+
+    // Precompute viewmodel -> worldmodel placement compensation if applicable (only when model is NOT directly ported!)
+    const viewComp = !portedSet.has(normEntModel) && Object.hasOwn(CSGO_MODEL_REMAP, normEntModel)
+      ? computeWeaponPlacementCompensation(normEntModel, pm.get("angles")?.value ?? "0 0 0", pm.get("origin")?.value ?? "0 0 0", modelBoxes)
+      : { compensated: false };
 
     // 2. Surgical edits inside kept entity block
     for (const child of ent.children ?? []) {
@@ -503,6 +865,12 @@ export function migrateVmfCompatibility(vmfInput, {
         const origLine = text.slice(child.span[0], child.span[1]);
 
         if (kl === "classname") {
+          if (cls === "prop_static" && portedSet.has(normEntModel)) {
+            const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), '"prop_dynamic"');
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.classesRemapped++;
+            continue;
+          }
           if (remapEntityClasses && Object.hasOwn(ENTITY_CLASS_REMAP, cls)) {
             const target = ENTITY_CLASS_REMAP[cls];
             const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${target}"`);
@@ -520,14 +888,39 @@ export function migrateVmfCompatibility(vmfInput, {
         }
 
         if (kl === "model") {
-          const normModel = child.value.trim().replaceAll("\\", "/").toLowerCase();
-          if (Object.hasOwn(CSGO_MODEL_REMAP, normModel)) {
+          const normModel = child.value.trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+          if (!portedSet.has(normModel) && Object.hasOwn(CSGO_MODEL_REMAP, normModel)) {
             const targetModel = CSGO_MODEL_REMAP[normModel];
             const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${targetModel}"`);
             edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
             stats.modelsRemapped++;
+            downgradeLedger.push({
+              kind: "model_remapped",
+              id,
+              from: normModel,
+              to: targetModel,
+              origin: pm.get("origin")?.value ?? "",
+            });
             continue;
           }
+          if (child.value.trim().startsWith("./")) {
+            const cleaned = child.value.trim().replace(/^\.\//, "");
+            const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${cleaned}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            continue;
+          }
+        }
+
+        if (viewComp.compensated && kl === "angles" && viewComp.angles !== child.value.trim()) {
+          const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${viewComp.angles}"`);
+          edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+          continue;
+        }
+        if (viewComp.compensated && kl === "origin" && viewComp.origin !== child.value.trim()) {
+          const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${viewComp.origin}"`);
+          edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+          stats.weaponPlacementsCompensated++;
+          continue;
         }
 
         if (stripUnsupportedKeyvalues && CSGO_UNSUPPORTED_KEYVALUES.has(kl)) {
@@ -591,14 +984,42 @@ export function migrateVmfCompatibility(vmfInput, {
     }
   }
 
-  const outText = dryRun ? text : applySpanEdits(text, edits);
+  let outText = dryRun ? text : applySpanEdits(text, edits);
+  let grenadeClipNormalized = null;
+  if (!dryRun && /tools\/toolsgrenadeclip/i.test(outText)) {
+    const gc = normalizeCsgoGrenadeClipBrushes(outText);
+    outText = gc.vmfText;
+    grenadeClipNormalized = { pureClipSolids: gc.pureClipSolids, mixedNodrawSolids: gc.mixedNodrawSolids };
+  }
+  let lightingCalibration = null;
+  if (!dryRun && calibrateLighting) {
+    const cal = calibrateCsgoLightingForGmod(outText);
+    outText = cal.vmfText;
+    lightingCalibration = { lightAdjusted: cal.lightAdjusted, tonemapAdjusted: cal.tonemapAdjusted };
+  }
+  let subTickIoNormalized = null;
+  if (!dryRun) {
+    const st = normalizeCsgoSubTickIoWindows(outText);
+    if (st.bhopWindowsWidened || st.pulseWindowsWidened || st.filterNegatedFixed) {
+      outText = st.vmfText;
+      subTickIoNormalized = {
+        bhopWindowsWidened: st.bhopWindowsWidened,
+        pulseWindowsWidened: st.pulseWindowsWidened,
+        filterNegatedFixed: st.filterNegatedFixed,
+      };
+    }
+  }
   return {
     schema: COMPAT_MIGRATOR_SCHEMA,
     targetBranch,
     dryRun,
-    changed: edits.length > 0,
+    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
     stats,
     luaBridgeHints,
+    downgradeLedger,
+    ...(grenadeClipNormalized ? { grenadeClipNormalized } : {}),
+    ...(lightingCalibration ? { lightingCalibration } : {}),
+    ...(subTickIoNormalized ? { subTickIoNormalized } : {}),
     bytes: Buffer.from(outText, "utf8"),
   };
 }

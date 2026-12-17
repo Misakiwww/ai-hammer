@@ -919,7 +919,8 @@ test("discoverMinigameComponents groups anonymous buttons and cuts global bus no
 test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal, and decorative func_detail demotion", () => {
   // 1. Semantic skybox classifier distinguishes solid/night/sunset/desert/overcast/day
   assert.equal(classifySemanticSkybox("black").category, "solid");
-  assert.equal(classifySemanticSkybox("nukeblank").category, "solid");
+  assert.equal(classifySemanticSkybox("sky_blank").category, "solid");
+  assert.equal(classifySemanticSkybox("nukeblank").category, "day");
   assert.equal(classifySemanticSkybox("sky_csgo_night02").category, "night");
   assert.equal(classifySemanticSkybox("sky_cs15_sunset01").category, "sunset");
   assert.equal(classifySemanticSkybox("sky_mirage_dust_hdr").category, "desert");

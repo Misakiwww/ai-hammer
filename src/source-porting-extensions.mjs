@@ -381,6 +381,11 @@ export function downgradeAdvancedCsgoVmt(vmtText) {
     out = noWaterLod;
     actions.push("removed_invalid_WaterLOD_proxy");
   }
+  const fixedEnvmap = out.replace(/^(\s*"?\$envmap"?\s+)"?environment maps[\\/][^"\r\n]+"?/gim, '$1"env_cubemap"');
+  if (fixedEnvmap !== out) {
+    out = fixedEnvmap;
+    actions.push("csgo_envmap_to_cubemap");
+  }
   return { changed: actions.length > 0, actions, vmtText: out };
 }
 
@@ -562,8 +567,12 @@ const SEMANTIC_SKYBOX_CANDIDATES = {
 
 export function classifySemanticSkybox(skyname) {
   const lower = String(skyname || "").trim().toLowerCase();
-  if (!lower || lower === "black" || lower === "nukeblank" || lower === "sky_blank" || lower === "white") {
+  if (!lower || lower === "black" || lower === "sky_blank" || lower === "white") {
     return { category: "solid", candidates: [] };
+  }
+  if (lower === "nukeblank") {
+    // CS:GO nukeblank relies on CS:GO-only 3D skydome models; in CS:S/GMod map to a real daylight skybox
+    return { category: "day", candidates: SEMANTIC_SKYBOX_CANDIDATES.day };
   }
   if (/night|moon|dark|space|star|lunar|midnight|black/.test(lower)) {
     return { category: "night", candidates: SEMANTIC_SKYBOX_CANDIDATES.night };
@@ -604,9 +613,18 @@ export function ensureSkyboxAssets({
   const absDir = resolve(assetDir);
   const missingVmtPaths = [];
   const wantedVpkPaths = [];
+  const semanticCheck = classifySemanticSkybox(skyname);
   for (const face of SKYBOX_FACES) {
     const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
-    if (!existsSync(join(absDir, vmtRel))) {
+    const vmtFull = join(absDir, vmtRel);
+    let needsFix = !existsSync(vmtFull);
+    if (!needsFix && semanticCheck.category !== "solid") {
+      try {
+        const existingTxt = readFileSync(vmtFull, "utf8");
+        if (/_fallback["'\s]/i.test(existingTxt)) needsFix = true;
+      } catch { /* ignore */ }
+    }
+    if (needsFix) {
       missingVmtPaths.push(vmtRel);
       wantedVpkPaths.push(vmtRel, `materials/skybox/${skyname}${face}.vtf`);
     }
@@ -1233,5 +1251,318 @@ export function auditAndRecoverMissingMapMaterials({
     recoveredFileCount: recoveredFiles.length,
     stillMissing,
     ok: stillMissing.length === 0,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 9. VTF v7.5 -> v7.4 Downgrade & Strict Zero-Missing Asset Gate (W2)       */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Downgrade a CS:GO VTF v7.5 buffer header in-place (on a copy) to v7.4 so
+ * Source 1 v20 / Garry's Mod can load it without falling back to purple-black.
+ */
+export function downgradeVtf75Buffer(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length < 16) {
+    return { changed: false, version: null, buffer: buf };
+  }
+  const b = Buffer.from(buf);
+  if (b.toString("ascii", 0, 4) !== "VTF\0") {
+    return { changed: false, version: null, buffer: b };
+  }
+  const major = b.readUInt32LE(4);
+  const minor = b.readUInt32LE(8);
+  if (major === 7 && minor >= 5) {
+    const out = Buffer.from(b);
+    out.writeUInt32LE(4, 8);
+    return { changed: true, fromVersion: `${major}.${minor}`, toVersion: "7.4", buffer: out };
+  }
+  return { changed: false, version: `${major}.${minor}`, buffer: b };
+}
+
+/**
+ * Recursively scan an asset directory and downgrade all VTF v7.5+ files to v7.4.
+ */
+export function downgradeVtf75Directory(assetDir, { dryRun = false } = {}) {
+  const absDir = resolve(assetDir);
+  const downgraded = [];
+  const scanned = { totalVtf: 0, alreadyCompatible: 0 };
+  if (!existsSync(absDir)) {
+    return { schema: PORTING_EXTENSIONS_SCHEMA, scanned, downgraded, ok: true };
+  }
+  const walk = (dir) => {
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full);
+      } else if (ent.isFile() && ent.name.toLowerCase().endsWith(".vtf")) {
+        scanned.totalVtf++;
+        const raw = readFileSync(full);
+        const res = downgradeVtf75Buffer(raw);
+        if (res.changed) {
+          if (!dryRun) writeFileSync(full, res.buffer);
+          downgraded.push({
+            path: full.slice(absDir.length + 1).replaceAll("\\", "/"),
+            fromVersion: res.fromVersion,
+            toVersion: res.toVersion,
+          });
+        } else {
+          scanned.alreadyCompatible++;
+        }
+      }
+    }
+  };
+  walk(absDir);
+  return { schema: PORTING_EXTENSIONS_SCHEMA, scanned, downgraded, ok: true };
+}
+
+/**
+ * Strict Zero-Missing Asset & Skybox Gate (W2).
+ * Verifies skybox 6 faces, brush materials, referenced VTFs, models, MDL studio
+ * versions (<49), and VTF versions (<=7.4) against an ordered asset resolver.
+ * Returns `ok: false` if ANY missing or incompatible asset remains.
+ */
+export function enforceStrictAssetGate({
+  vmfText,
+  resolveAsset,
+  vtfBuffers = [],
+  downgradeLedger = [],
+} = {}) {
+  const text = String(vmfText || "");
+  const skyMatch = text.match(/"skyname"\s+"([^"]+)"/i);
+  const skyname = skyMatch ? skyMatch[1].trim() : "";
+
+  const missingSkyFaces = [];
+  const missingSkyVtfs = [];
+  const missingVmts = [];
+  const missingVtfs = [];
+  const missingModels = [];
+  const v49Models = [];
+  const incompatibleVtfs = [];
+
+  const IGNORED_VTF = new Set([
+    "materials/animatedtextureframenumvar.vtf",
+    "materials/_rt_camera.vtf",
+    "materials/_rt_waterreflection.vtf",
+    "materials/_rt_waterrefraction.vtf",
+  ]);
+
+  if (skyname) {
+    for (const face of SKYBOX_FACES) {
+      const vmtPath = `materials/skybox/${skyname.toLowerCase()}${face}.vmt`;
+      const hit = resolveAsset(vmtPath);
+      if (!hit?.found) {
+        missingSkyFaces.push(vmtPath);
+      } else if (hit.content) {
+        const refs = extractVmtReferencedAssets(Buffer.from(hit.content).toString("latin1"));
+        for (const vtf of refs.vtfs) {
+          if (IGNORED_VTF.has(vtf)) continue;
+          const vHit = resolveAsset(vtf);
+          if (!vHit?.found) missingSkyVtfs.push(vtf);
+        }
+      }
+    }
+  }
+
+  const matSet = new Set();
+  for (const m of text.matchAll(/"material"\s+"([^"]+)"/gi)) {
+    const raw = m[1].trim().replaceAll("\\", "/").toLowerCase();
+    if (!raw || raw.startsWith("tools/")) continue;
+    matSet.add(raw);
+  }
+  const checkedVtf = new Set();
+  for (const mat of matSet) {
+    const vmtPath = `materials/${mat}.vmt`;
+    const hit = resolveAsset(vmtPath);
+    if (!hit?.found) {
+      missingVmts.push(vmtPath);
+      continue;
+    }
+    if (hit.content) {
+      const refs = extractVmtReferencedAssets(Buffer.from(hit.content).toString("latin1"));
+      for (const vtf of refs.vtfs) {
+        if (IGNORED_VTF.has(vtf) || checkedVtf.has(vtf)) continue;
+        checkedVtf.add(vtf);
+        const vHit = resolveAsset(vtf);
+        if (!vHit?.found) {
+          missingVtfs.push({ path: vtf, fromVmt: vmtPath });
+        } else if (vHit.content && vHit.content.length >= 12 && Buffer.from(vHit.content).toString("ascii", 0, 4) === "VTF\0") {
+          const b = Buffer.from(vHit.content);
+          const maj = b.readUInt32LE(4), min = b.readUInt32LE(8);
+          if (maj > 7 || (maj === 7 && min >= 5)) incompatibleVtfs.push({ path: vtf, version: `${maj}.${min}` });
+        }
+      }
+    }
+  }
+
+  const mdlSet = new Set();
+  for (const m of text.matchAll(/"model"\s+"([^"]+\.mdl)"/gi)) {
+    mdlSet.add(m[1].trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase());
+  }
+  for (const mdl of mdlSet) {
+    const hit = resolveAsset(mdl);
+    if (!hit?.found) {
+      missingModels.push(mdl);
+    } else if (hit.content && hit.content.length >= 8 && Buffer.from(hit.content).toString("ascii", 0, 4) === "IDST") {
+      const ver = Buffer.from(hit.content).readInt32LE(4);
+      if (ver >= 49) v49Models.push({ path: mdl, version: ver });
+    }
+  }
+
+  for (const item of vtfBuffers) {
+    const b = Buffer.from(item.content || []);
+    if (b.length >= 12 && b.toString("ascii", 0, 4) === "VTF\0") {
+      const maj = b.readUInt32LE(4), min = b.readUInt32LE(8);
+      if (maj > 7 || (maj === 7 && min >= 5)) incompatibleVtfs.push({ path: item.path, version: `${maj}.${min}` });
+    }
+  }
+
+  const blockerCount =
+    missingSkyFaces.length +
+    missingSkyVtfs.length +
+    missingVmts.length +
+    missingVtfs.length +
+    missingModels.length +
+    v49Models.length +
+    incompatibleVtfs.length;
+
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    ok: blockerCount === 0,
+    blockerCount,
+    skyname,
+    missingSkyFaces,
+    missingSkyVtfs,
+    missingVmts,
+    missingVtfs,
+    missingModels,
+    v49Models,
+    incompatibleVtfs,
+    downgradeLedger: [...downgradeLedger],
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* 10. Original CS:GO v49 Static Model Direct Porting (v49 -> v48 + VMT/VTF)  */
+/* -------------------------------------------------------------------------- */
+
+function parseMdlMaterialsQuick(buf) {
+  if (!buf || buf.length < 408 || buf.toString("ascii", 0, 4) !== "IDST") return { cdDirs: [], texNames: [] };
+  const count = buf.readInt32LE(204), texIdx = buf.readInt32LE(208);
+  const cdCount = buf.readInt32LE(212), cdIdx = buf.readInt32LE(216);
+  const readStr = (at) => {
+    if (at < 0 || at >= buf.length) return "";
+    let end = at;
+    while (end < buf.length && buf[end] !== 0) end++;
+    return buf.toString("latin1", at, end);
+  };
+  const cdDirs = [];
+  if (cdCount > 0 && cdCount <= 32 && cdIdx >= 408 && cdIdx + cdCount * 4 <= buf.length) {
+    for (let i = 0; i < cdCount; i++) {
+      const s = readStr(buf.readInt32LE(cdIdx + i * 4)).replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+      if (s) cdDirs.push(s + "/");
+    }
+  }
+  const texNames = [];
+  if (count > 0 && count <= 256 && texIdx >= 408 && texIdx + count * 64 <= buf.length) {
+    for (let i = 0; i < count; i++) {
+      const base = texIdx + i * 64;
+      const name = readStr(base + buf.readInt32LE(base)).replaceAll("\\", "/");
+      if (name) texNames.push(name);
+    }
+  }
+  return { cdDirs, texNames };
+}
+
+/**
+ * Extract an original CS:GO model (.mdl/.vvd/.dx90.vtx/.phy) and all its referenced
+ * VMT/VTF materials directly from local CS:GO Legacy sources, patch v49 -> v48 for
+ * GMod/CS:S compatibility, downgrade CS:GO VMT shaders & VTF 7.5 -> 7.4, and write
+ * into `outAssetDir`. Preserves 100% original geometry, scale, and orientation.
+ */
+export function extractAndPortCsgoModel(mdlRelPath, {
+  resolveCsgoAsset,
+  outAssetDir,
+  dryRun = false,
+} = {}) {
+  const normMdl = String(mdlRelPath || "").trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+  if (!normMdl.endsWith(".mdl")) return { ok: false, reason: "not_mdl", path: normMdl };
+  const mdlHit = resolveCsgoAsset(normMdl);
+  if (!mdlHit?.found || !mdlHit.content) return { ok: false, reason: "mdl_not_in_csgo", path: normMdl };
+
+  const mdlBuf = Buffer.from(mdlHit.content);
+  if (mdlBuf.length < 408 || mdlBuf.toString("ascii", 0, 4) !== "IDST") {
+    return { ok: false, reason: "invalid_mdl_header", path: normMdl };
+  }
+  const origVer = mdlBuf.readInt32LE(4);
+  if (origVer >= 49) mdlBuf.writeInt32LE(48, 4);
+
+  const written = [];
+  const writeOut = (rel, data) => {
+    if (!dryRun && outAssetDir) {
+      const dst = join(resolve(outAssetDir), rel);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, data);
+    }
+    written.push(rel);
+  };
+
+  writeOut(normMdl, mdlBuf);
+  const stem = normMdl.slice(0, -4);
+  let dx90Buf = null;
+  for (const ext of [".vvd", ".dx90.vtx", ".dx80.vtx", ".sw.vtx", ".phy"]) {
+    const h = resolveCsgoAsset(stem + ext);
+    if (h?.found && h.content) {
+      if (ext === ".dx90.vtx") dx90Buf = Buffer.from(h.content);
+      writeOut(stem + ext, Buffer.from(h.content));
+    }
+  }
+  // Ensure .dx80.vtx exists (some Source 1 loaders look for it alongside .dx90.vtx)
+  if (dx90Buf && !written.includes(stem + ".dx80.vtx")) {
+    writeOut(stem + ".dx80.vtx", dx90Buf);
+  }
+
+  // Extract & downgrade all VMT + VTF textures referenced by this MDL
+  const { cdDirs, texNames } = parseMdlMaterialsQuick(mdlBuf);
+  const dirsToTry = cdDirs.length ? cdDirs : [""];
+  const extractedMats = [];
+  const missingMats = [];
+  for (const name of texNames) {
+    let foundVmt = null;
+    for (const cd of dirsToTry) {
+      const vmtRel = `materials/${cd}${name}.vmt`.replace(/\/+/g, "/").toLowerCase();
+      const vh = resolveCsgoAsset(vmtRel);
+      if (vh?.found && vh.content) {
+        foundVmt = { rel: vmtRel, content: Buffer.from(vh.content).toString("utf8") };
+        break;
+      }
+    }
+    if (!foundVmt) {
+      missingMats.push(name);
+      continue;
+    }
+    const dg = downgradeAdvancedCsgoVmt(foundVmt.content);
+    const finalVmt = dg.changed ? dg.vmtText : foundVmt.content;
+    writeOut(foundVmt.rel, Buffer.from(finalVmt, "utf8"));
+    extractedMats.push(foundVmt.rel);
+
+    const refs = extractVmtReferencedAssets(finalVmt);
+    for (const vtfRel of refs.vtfs) {
+      const th = resolveCsgoAsset(vtfRel);
+      if (th?.found && th.content) {
+        const vtfDg = downgradeVtf75Buffer(th.content);
+        writeOut(vtfRel, vtfDg.buffer);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    path: normMdl,
+    fromVersion: origVer,
+    toVersion: origVer >= 49 ? 48 : origVer,
+    writtenCount: written.length,
+    extractedMats,
+    missingMats,
   };
 }
