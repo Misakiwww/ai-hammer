@@ -1725,6 +1725,8 @@ const VALID_E2E_STEP_ACTIONS = new Set([
   "assert_player_state",
   "assert_player_teleported",
   "assert_player_damaged",
+  "assert_player_moved",
+  "assert_bots_outcome",
   "capture",
 ]);
 
@@ -1735,6 +1737,16 @@ const ASSERTION_E2E_STEP_ACTIONS = new Set([
   "assert_player_state",
   "assert_player_teleported",
   "assert_player_damaged",
+  "assert_player_moved",
+  "assert_bots_outcome",
+]);
+
+const PLAYER_OUTCOME_E2E_ACTIONS = new Set([
+  "assert_player_state",
+  "assert_player_teleported",
+  "assert_player_damaged",
+  "assert_player_moved",
+  "assert_bots_outcome",
 ]);
 
 /**
@@ -1748,6 +1760,7 @@ const ASSERTION_E2E_STEP_ACTIONS = new Set([
  */
 export function validateE2ePlanCoverage(dossier, plan) {
   const allIds = new Set((dossier?.summary || []).map((c) => c.componentId));
+  const summaryById = new Map((dossier?.summary || []).map((c) => [c.componentId, c]));
   const covered = new Set();
   const skipped = new Map();
   const unknownComponentIds = [];
@@ -1779,6 +1792,7 @@ export function validateE2ePlanCoverage(dossier, plan) {
 
     const savedSnapshots = new Set();
     let assertionCount = 0;
+    let playerOutcomeCount = 0;
     let captureCount = 0;
     for (let i = 0; i < (sc.steps || []).length; i++) {
       const st = sc.steps[i];
@@ -1788,6 +1802,7 @@ export function validateE2ePlanCoverage(dossier, plan) {
         continue;
       }
       if (ASSERTION_E2E_STEP_ACTIONS.has(st.action)) assertionCount++;
+      if (PLAYER_OUTCOME_E2E_ACTIONS.has(st.action)) playerOutcomeCount++;
       if (st.action === "capture") captureCount++;
       if (st.fromSnapshot && !savedSnapshots.has(st.fromSnapshot)) {
         stepErrors.push(`${stepTag} (${st.action}): missing prior snapshot '${st.fromSnapshot}'`);
@@ -1817,12 +1832,15 @@ export function validateE2ePlanCoverage(dossier, plan) {
     }
 
     const mode = String(sc?.verificationMode || "ASSERTED").toUpperCase();
+    const coversLethalComponent = ids.some((id) => (summaryById.get(id)?.counts?.hurts || 0) > 0);
     if (mode === "NEEDS_VISUAL_CHECK") {
       if (captureCount === 0 && !String(sc?.visualCheckReason || "").trim()) {
         stepErrors.push(`${scId}: NEEDS_VISUAL_CHECK scenario must include a 'capture' step or non-empty 'visualCheckReason'`);
       }
     } else if (assertionCount === 0) {
       stepErrors.push(`${scId}: scenario has 0 assertion steps (existence/use-only scenario is rejected as false-PASS; add assert_* steps or mark verificationMode='NEEDS_VISUAL_CHECK')`);
+    } else if (coversLethalComponent && playerOutcomeCount === 0) {
+      stepErrors.push(`${scId}: MECHANISM_ONLY_NO_PLAYER_OUTCOME (covers lethal trigger_hurt component but has 0 player outcome assertions; place bots in hazard and assert assert_player_damaged / assert_player_state / assert_bots_outcome)`);
     }
   }
 

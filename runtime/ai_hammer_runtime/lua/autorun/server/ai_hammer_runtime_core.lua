@@ -355,7 +355,108 @@ hook.Add("Think", "AIHammerRuntime_WeaponAura", function()
     end
 end)
 
--- 5. Idempotent cleanup on spawn, death, and round reset
+-- 5. Preserve original mapper placement for armory & outdoor constrained weapon_* entities
+local function applyConstrainedWeaponPlacements()
+    local cfg = getActiveConfig()
+    timer.Simple(0.15, function()
+        for _, ent in ipairs(ents.GetAll()) do
+            if not IsValid(ent) or not ent:IsWeapon() then continue end
+            if IsValid(ent:GetOwner()) then continue end
+            if bit.band(ent:GetSpawnFlags(), 1) ~= 0 then
+                local phys = ent:GetPhysicsObject()
+                if IsValid(phys) then
+                    phys:EnableMotion(false)
+                    phys:Sleep()
+                end
+            end
+        end
+        if cfg and istable(cfg.constrainedWeapons) then
+            for _, spec in ipairs(cfg.constrainedWeapons) do
+                if not istable(spec.origin) or not istable(spec.angles) then continue end
+                local targetPos = Vector(spec.origin[1], spec.origin[2], spec.origin[3])
+                local targetAng = Angle(spec.angles[1], spec.angles[2], spec.angles[3])
+                for _, ent in ipairs(ents.FindInSphere(targetPos, 48)) do
+                    if not IsValid(ent) or not ent:IsWeapon() or IsValid(ent:GetOwner()) then continue end
+                    if spec.classname and ent:GetClass() ~= spec.classname then continue end
+                    ent:SetPos(targetPos)
+                    ent:SetAngles(targetAng)
+                    local phys = ent:GetPhysicsObject()
+                    if IsValid(phys) then
+                        phys:EnableMotion(false)
+                        phys:Sleep()
+                    end
+                    break
+                end
+            end
+        end
+    end)
+end
+
+-- 7. Universal GMod fix: trigger_hurt parented under func_physbox fails native StartTouch in Source 2013
+local PHYS_PARENTED_HURTS = {}
+local LAST_PHYS_HURT_TICK = 0
+local LAST_PHYS_HURT_HIT = {}
+
+local function hasPhysboxAncestor(ent)
+    local cur = IsValid(ent) and ent:GetParent() or nil
+    local depth = 0
+    while IsValid(cur) and depth < 6 do
+        if cur:IsWeapon() then return false end
+        if cur:GetClass() == "func_physbox" then return true end
+        cur = cur:GetParent()
+        depth = depth + 1
+    end
+    return false
+end
+
+local function rebuildPhysParentedHurts()
+    PHYS_PARENTED_HURTS = {}
+    table.Empty(LAST_PHYS_HURT_HIT)
+    for _, ent in ipairs(ents.FindByClass("trigger_hurt")) do
+        if IsValid(ent) and hasPhysboxAncestor(ent) then
+            table.insert(PHYS_PARENTED_HURTS, ent)
+        end
+    end
+end
+
+hook.Add("Think", "AIHammerRuntime_PhysParentedHurtTick", function()
+    if #PHYS_PARENTED_HURTS == 0 then return end
+    local now = CurTime()
+    if now - LAST_PHYS_HURT_TICK < 0.15 then return end
+    LAST_PHYS_HURT_TICK = now
+
+    -- Respect JailBreak Round_Warmup (round=5) PvP/hazard suppression
+    if GAMEMODE and isfunction(GAMEMODE.GetRound) and GAMEMODE:GetRound() == 5 then return end
+
+    for _, hurt in ipairs(PHYS_PARENTED_HURTS) do
+        if not IsValid(hurt) then continue end
+        if hurt:GetInternalVariable("m_bDisabled") == true then continue end
+        local dmgVal = tonumber(hurt:GetInternalVariable("m_flDamage")) or 0
+        if dmgVal <= 0 then continue end
+        local mins, maxs = hurt:WorldSpaceAABB()
+        if not mins or not maxs then continue end
+        for _, ply in ipairs(ents.FindInBox(mins, maxs)) do
+            if IsValid(ply) and ply:IsPlayer() and ply:Alive() then
+                local last = LAST_PHYS_HURT_HIT[ply] or 0
+                if now - last >= 0.45 then
+                    LAST_PHYS_HURT_HIT[ply] = now
+                    local d = DamageInfo()
+                    d:SetDamage(dmgVal)
+                    d:SetAttacker(hurt)
+                    d:SetInflictor(hurt)
+                    d:SetDamageType(DMG_CRUSH)
+                    ply:TakeDamageInfo(d)
+                end
+            end
+        end
+    end
+end)
+
+-- 6. Idempotent cleanup on spawn, death, and round reset
+hook.Add("InitPostEntity", "AIHammerRuntime_LockWeaponsInit", function()
+    applyConstrainedWeaponPlacements()
+    timer.Simple(0.2, rebuildPhysParentedHurts)
+end)
 hook.Add("PlayerSpawn", "AIHammerRuntime_ResetSpawn", clearPlayerState)
 hook.Add("PlayerDeath", "AIHammerRuntime_ResetDeath", clearPlayerState)
 hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
@@ -364,7 +465,11 @@ hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
     end
     table.Empty(SPEEDMOD_PLAYERS)
     table.Empty(LAST_ATTACK2)
+    applyConstrainedWeaponPlacements()
+    timer.Simple(0.2, rebuildPhysParentedHurts)
 end)
+-- Also build immediately on hot-reload
+rebuildPhysParentedHurts()
 
 concommand.Add("ai_hammer_runtime_status", function(ply)
     if IsValid(ply) then return end
