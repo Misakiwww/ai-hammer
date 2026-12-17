@@ -4,6 +4,7 @@
 
   <p>
     <a href="./README.md">English</a> ·
+    <a href="#csgo--garrys-mod-地图移植">CS:GO 地图移植</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#效果展示">效果展示</a> ·
     <a href="#命令一览">命令一览</a> ·
@@ -23,7 +24,7 @@
 
 ## 简介
 
-**AI-Hammer** 让 AI 编程助手（Claude Code、Cursor、Codex 等）能够通过命令行或 MCP 协议，直接创建、检查、修复、渲染并编译 **Source 1**（Garry's Mod / Counter-Strike: Source）地图。
+**AI-Hammer** 让 AI 编程助手（Claude Code、Cursor、Codex 等）能够通过命令行或 MCP 协议，直接创建、检查、修复、**将 CS:GO 地图移植到 Garry's Mod**、渲染并编译 **Source 1**（Garry's Mod / Counter-Strike: Source）地图。
 
 项目基于纯 **Node.js `>=22`** 编写，**零第三方运行时依赖**（不需要 `node_modules`）。它不是给旧版 Hammer GUI 套一层点击脚本，而是直接用代码实现了 VMF 读写、CSG 笔刷运算、二进制资产解析、地图错误检查、2D/3D 预览渲染以及 `vbsp`/`vvis`/`vrad` 编译调用。
 
@@ -34,7 +35,30 @@
 - **直接解析二进制资产**：直接读取 `.vpk` 压缩包、`.vtf` 贴图像素、`.mdl`/`.vvd` 真实模型顶点和 `.bsp` 内部数据，不靠猜文本字段。
 - **自动查错与修复**：覆盖 Valve Hammer 官方 23 项 `Alt+P` 检查与 9 类自动修复，同时检测 3D 笔刷重叠、共面闪烁（Z-fighting）、模型穿模、拆墙暴露 `NODRAW` 面、悬空道具和断链实体 I/O。
 - **内置 2D / 3D 预览图**：自动生成带刻度的 2D 正交三视图（`xy`/`xz`/`yz`）和多视角 3D 渲染图，方便 AI 在编译前看图核对结构。
+- **CS:GO → Garry's Mod 地图移植流水线**：内置端到端自动化移植工具（`scripts/port-map-gmod.mjs`），支持 VTF `7.5 -> 7.4` 与 MDL `v49 -> v48` 降级、`csgo_legacy` VPK 资产提取、语义高清天空盒替换、三类武器与 66-tick 连跳兼容迁移、共享 Lua 运行时内核、LZMA 瘦身打包以及图谱驱动的小游戏实机 E2E 验收。
 - **老图安全二改**：重新编译现有地图时，自动读取原 `.bsp` 的光照参数和 Cubemap，避免烘焙光照和环境反射丢失。
+
+---
+
+## CS:GO → Garry's Mod 地图移植
+
+AI-Hammer 已完整支持 **CS:GO 地图向 Garry's Mod 的零依赖自动化移植**，成品地图所有依赖均内嵌打包，**玩家端无需安装或挂载 CS:GO 即可直接游玩**：
+
+- **二进制资产降级与严格门禁**（`src/source-porting-extensions.mjs`、`src/source-porting-pipeline.mjs`）：
+  - 自动完成 VTF `7.5 -> 7.4` 降级，并直接从本机 `csgo_legacy` VPK 提取和修补 `.mdl` `v49 -> v48` 模型及配套 `.vvd`/`.vtx`/`.phy`/`.vmt`/`.vtf`。
+  - 将 CS:GO 专属天空盒（如 `nukeblank`）按语义替换为高清 CS:S/GMod 天空盒，自动补齐缺失材质，编译前经 `enforceStrictAssetGate` 硬门禁拦截任何缺失贴图、不兼容版本或损坏天空盒（杜绝 `error.mdl` 与紫黑格）。
+- **玩法与引擎底层兼容迁移**（`src/source-compat-migrator.mjs`）：
+  - 恢复展示枪（`v_* -> w_*`）、军械库（`game_player_equip`）与室外斜放武器并做包围盒对齐；自动将移植的 CS:GO `prop_static` 升格为 `prop_dynamic`，避免被 `vbsp` 静默丢弃。
+  - 规范化 `TOOLSGRENADECLIP` 笔刷，将 CS:GO 10ms 子帧连跳/IO 脉冲适配为 GMod 66-tick，并生成纯数据配置挂载至共享内核 `runtime/ai_hammer_runtime`（统一支持地图神器与 `func_physbox` 父级 `trigger_hurt` 伤害修复）。
+- **全视距光照编译与 LZMA 瘦身打包**（`scripts/compile-and-pack-gmod.mjs`）：
+  - 通过编译器覆盖层执行默认全视距 `vvis` 与 `vrad -both -final`（防止 `SURF_NOLIGHT` 全亮失光），清理 CS:GO 死载荷（`.vhv/.dds/.nut/.kv/.nav/.ain`）并用 `bspzip -repack -compress` 压缩打包（实测体积可缩减至原图约 **15%–20%**，最高缩减 **84.5%**）。
+- **小游戏实机 E2E 验收与标牌汉化**（`src/source-minigame-engine.mjs`、`data/jailbreak-localization-glossary.json`）：
+  - 自动发现地图小游戏拓扑图并执行防假 PASS 实机校验（要求真实玩家位移或假人击杀结果、`0` Lua 报错、`0` `error.mdl`），同时支持实体文本与 VTF 标牌双层中文化。
+
+```bash
+# 查看 CS:GO -> GMod 一键移植与编译打包命令行参数
+node scripts/port-map-gmod.mjs --help
+```
 
 ---
 
@@ -77,7 +101,7 @@ node bin/ai-hammer.mjs help
 # 检查本机 Windows Source 1 环境（Steam、GMod、VPK、FGD、vbsp/vvis/vrad、Chrome）
 node bin/ai-hammer.mjs doctor
 
-# 运行无游戏依赖测试套件（252 项测试，Windows 与 Linux 均可直接跑通）
+# 运行无游戏依赖测试套件（287 项测试，Windows 与 Linux 均可直接跑通）
 npm test
 ```
 
@@ -136,7 +160,7 @@ node examples/courtyard-pavilion/build.mjs
 
 - **仅支持 Source 1**：已在 Garry's Mod 和 Counter-Strike: Source 实测，不支持 Source 2（`.vmap` / CS2）。
 - **无桌面 GUI**：定位是无头编辑内核，需要手工精修时直接用 Hammer++ 打开输出的 `.vmf` 即可。
-- **编译依赖 Windows + Source SDK**：编辑、查错、2D 渲染和 252 项单测在 Windows / Linux / macOS 均可运行；调用 `vbsp`/`vvis`/`vrad` 编译 `.bsp` 需要本机 Windows 游戏环境。
+- **编译依赖 Windows + Source SDK**：编辑、查错、2D 渲染和 287 项单测在 Windows / Linux / macOS 均可运行；调用 `vbsp`/`vvis`/`vrad` 编译 `.bsp` 需要本机 Windows 游戏环境。
 
 ---
 
