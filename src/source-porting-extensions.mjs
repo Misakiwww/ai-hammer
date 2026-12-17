@@ -125,15 +125,18 @@ export function decompressSourceLzma(buffer) {
   const stdPayload = Buffer.concat([stdHeader, buffer.subarray(17, 17 + lzmaSize)]);
 
   // Decode via system python's stdlib lzma (zero npm dependency).
-  // Use LZMADecompressor(FORMAT_ALONE) with max_length so both Valve BSP lumps
-  // and Python-compressed FORMAT_ALONE streams (with EOPM) decode reliably across liblzma versions.
+  // Try exact-size FORMAT_ALONE header first (Valve BSP lumps without EOPM),
+  // then fall back to unknown-size (0xFFFFFFFFFFFFFFFF) header for EOPM-terminated streams
+  // on strict liblzma >=5.4 builds (e.g. Windows Python 3.12+).
   const pyCode = [
     "import sys, lzma",
     "raw = sys.stdin.buffer.read()",
-    "d = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE)",
-    `out = d.decompress(raw, max_length=${actualSize})`,
-    "sys.stdout.buffer.write(out)",
-  ].join("; ");
+    "try:",
+    "    out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(raw)",
+    "except lzma.LZMAError:",
+    "    out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(raw[:5] + b'\\xff'*8 + raw[13:])",
+    `sys.stdout.buffer.write(out[:${actualSize}])`,
+  ].join("\n");
   let py = null;
   for (const bin of ["python", "python3"]) {
     const res = spawnSync(
