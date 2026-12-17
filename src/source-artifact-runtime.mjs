@@ -462,6 +462,33 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     };
   }
 
+  const THROWABLE_EQUIP_CLASSES = new Set([
+    "weapon_hegrenade",
+    "weapon_flashbang",
+    "weapon_smokegrenade",
+    "weapon_molotov",
+    "weapon_incgrenade",
+    "weapon_decoy",
+  ]);
+  const grenadeEquips = {};
+  for (const entBlock of parsed.entities) {
+    const pm = getPairMap(entBlock);
+    const cls = (pm.get("classname")?.value ?? "").trim().toLowerCase();
+    if (cls !== "game_player_equip") continue;
+    const tn = (pm.get("targetname")?.value ?? "").trim().toLowerCase();
+    if (!tn) continue;
+    const list = [];
+    for (const [k, pair] of pm.entries()) {
+      const kl = String(k || "").toLowerCase();
+      if (THROWABLE_EQUIP_CLASSES.has(kl) && Number(pair?.value ?? "0") > 0) {
+        list.push(kl);
+      }
+    }
+    if (list.length > 0) {
+      grenadeEquips[tn] = list.sort();
+    }
+  }
+
   return {
     schema: ARTIFACT_RUNTIME_SCHEMA,
     summary: {
@@ -475,6 +502,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       gameUiAttack2Count: Object.keys(gameUiAttack2).length,
       weaponAuraCount: Object.keys(weaponAuras).length,
       triggerHurtCount: Object.keys(triggerHurts).length,
+      grenadeEquipCount: Object.keys(grenadeEquips).length,
     },
     sinkAnchors,
     implicitTagEdges,
@@ -485,6 +513,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       weaponPickups,
       gameUiAttack2,
       weaponAuras,
+      grenadeEquips,
       vscripts: autoVscriptFuncs,
     },
   };

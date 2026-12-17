@@ -1586,3 +1586,185 @@ export function extractAndPortCsgoModel(mdlRelPath, {
     missingMats,
   };
 }
+
+/**
+ * Spatial-grid batching of unnamed, static, IO-free `func_illusionary` brush entities.
+ * Preserves 100% identical visuals, non-solid collision, and localized PVS culling while
+ * eliminating hundreds of redundant networked edicts and per-frame draw calls.
+ */
+export function mergeStaticFuncIllusionaries(vmfText, { cellSize = 1024 } = {}) {
+  const text = String(vmfText || "");
+  const entRe = /(?:^|\r?\n)entity\r?\n\{/g;
+  const blocks = [];
+  let m;
+  while ((m = entRe.exec(text)) !== null) {
+    const start = m.index + (text[m.index] === "\r" ? 2 : text[m.index] === "\n" ? 1 : 0);
+    const openIdx = text.indexOf("{", start);
+    let depth = 0;
+    let inQuotes = false;
+    let end = -1;
+    for (let i = openIdx; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '"' && text[i - 1] !== "\\") inQuotes = !inQuotes;
+      else if (!inQuotes) {
+        if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+    }
+    if (end > openIdx) {
+      blocks.push({ start, end, body: text.slice(start, end) });
+    }
+  }
+
+  const extractSolids = (entBody) => {
+    const solids = [];
+    const sRe = /\r?\n\tsolid\r?\n\t\{/g;
+    let sm;
+    while ((sm = sRe.exec(entBody)) !== null) {
+      const sStart = sm.index;
+      const sOpen = entBody.indexOf("{", sStart);
+      let depth = 0;
+      let inQuotes = false;
+      let sEnd = -1;
+      for (let i = sOpen; i < entBody.length; i++) {
+        const ch = entBody[i];
+        if (ch === '"' && entBody[i - 1] !== "\\") inQuotes = !inQuotes;
+        else if (!inQuotes) {
+          if (ch === "{") depth++;
+          else if (ch === "}") {
+            depth--;
+            if (depth === 0) {
+              sEnd = i + 1;
+              break;
+            }
+          }
+        }
+      }
+      if (sEnd > sOpen) solids.push(entBody.slice(sStart, sEnd));
+    }
+    return solids;
+  };
+
+  const buckets = new Map();
+  let scanned = 0;
+  for (let idx = 0; idx < blocks.length; idx++) {
+    const b = blocks[idx];
+    if (!/"classname"\s+"func_illusionary"/i.test(b.body)) continue;
+    scanned++;
+    if (/"targetname"\s+"[^"]+"/i.test(b.body)) continue;
+    if (/"parentname"\s+"[^"]+"/i.test(b.body)) continue;
+    if (/\bconnections\s*\{/i.test(b.body)) continue;
+    const solids = extractSolids(b.body);
+    if (solids.length === 0) continue;
+
+    let cx = 0, cy = 0, cz = 0;
+    const om = b.body.match(/"origin"\s+"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)"/i);
+    if (om) {
+      cx = Number(om[1]); cy = Number(om[2]); cz = Number(om[3]);
+    } else {
+      const pts = [...b.body.matchAll(/\((-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)/g)];
+      if (pts.length > 0) {
+        for (const p of pts) { cx += Number(p[1]); cy += Number(p[2]); cz += Number(p[3]); }
+        cx /= pts.length; cy /= pts.length; cz /= pts.length;
+      }
+    }
+
+    const kv = (k) => (b.body.match(new RegExp(`"${k}"\\s+"([^"]*)"`, "i")) || [])[1] || "";
+    const gx = Math.floor(cx / cellSize);
+    const gy = Math.floor(cy / cellSize);
+    const gz = Math.floor(cz / cellSize);
+    const bucketKey = [
+      gx, gy, gz,
+      kv("rendermode"), kv("renderfx"), kv("rendercolor"), kv("renderamt"),
+      kv("disableshadows"), kv("disablereceiveshadows"),
+    ].join("|");
+
+    if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
+    buckets.get(bucketKey).push({ idx, block: b, solids, cx, cy, cz });
+  }
+
+  const edits = [];
+  let mergedGroups = 0;
+  let entitiesRemoved = 0;
+  for (const items of buckets.values()) {
+    if (items.length < 2) continue;
+    mergedGroups++;
+    const keep = items[0];
+    const extraSolids = [];
+    let sumX = keep.cx, sumY = keep.cy, sumZ = keep.cz;
+    for (let i = 1; i < items.length; i++) {
+      extraSolids.push(...items[i].solids);
+      sumX += items[i].cx; sumY += items[i].cy; sumZ += items[i].cz;
+      edits.push({ start: items[i].block.start, end: items[i].block.end, replacement: "" });
+      entitiesRemoved++;
+    }
+    const avgX = Number((sumX / items.length).toFixed(2));
+    const avgY = Number((sumY / items.length).toFixed(2));
+    const avgZ = Number((sumZ / items.length).toFixed(2));
+    let mergedBody = keep.block.body;
+    if (/"origin"\s+"[^"]+"/i.test(mergedBody)) {
+      mergedBody = mergedBody.replace(/"origin"\s+"[^"]+"/i, `"origin" "${avgX} ${avgY} ${avgZ}"`);
+    }
+    const lastBrace = mergedBody.lastIndexOf("}");
+    mergedBody = mergedBody.slice(0, lastBrace) + extraSolids.join("") + "\n" + mergedBody.slice(lastBrace);
+    edits.push({ start: keep.block.start, end: keep.block.end, replacement: mergedBody });
+  }
+
+  if (edits.length === 0) {
+    return { vmfText: text, scanned, mergedGroups: 0, entitiesRemoved: 0 };
+  }
+  edits.sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.replacement + out.slice(e.end);
+  }
+  return { vmfText: out, scanned, mergedGroups, entitiesRemoved };
+}
+
+/**
+ * Upgrade hard-edge cutout VMTs (foliage, grass, iron fences, pixel glass) from
+ * expensive `$translucent 1` (disables Early-Z + forces per-frame CPU sorting)
+ * to `$alphatest 1` + `$alphatestreference 0.5`.
+ */
+export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {}) {
+  const matsRoot = join(assetsDir, "materials");
+  if (!existsSync(matsRoot)) return { scanned: 0, upgraded: 0, files: [] };
+  const CUTOUT_NAME_RE = /(grass|foliage|leaf|leaves|vine|bush|fern|tree|branch|fence|grate|chainlink|cage|railing|ladder|glass)/i;
+  const upgradedFiles = [];
+  let scanned = 0;
+
+  function walk(dir) {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const abs = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs);
+      } else if (entry.name.toLowerCase().endsWith(".vmt")) {
+        scanned++;
+        const rel = relative(assetsDir, abs).replaceAll("\\", "/");
+        if (!CUTOUT_NAME_RE.test(rel)) continue;
+        const raw = readFileSync(abs, "utf8");
+        if (!/^\s*"?(LightmappedGeneric|VertexLitGeneric)"?/im.test(raw)) continue;
+        if (/%compilewater|\$additive|\$alpha\b|Water|Refract/i.test(raw)) continue;
+        if (!/"\$translucent"\s+"?1"?/i.test(raw)) continue;
+        if (/"\$alphatest"\s+"?1"?/i.test(raw)) continue;
+
+        const next = raw.replace(
+          /"\$translucent"\s+"?1"?/i,
+          '"$alphatest" "1"\n\t"$alphatestreference" "0.5"',
+        );
+        if (next !== raw) {
+          if (!dryRun) writeFileSync(abs, next, "utf8");
+          upgradedFiles.push(rel);
+        }
+      }
+    }
+  }
+  walk(matsRoot);
+  return { scanned, upgraded: upgradedFiles.length, files: upgradedFiles };
+}

@@ -112,13 +112,111 @@ for k, cfg in pairs(AIHammerRuntime.PendingConfigs) do
 end
 AIHammerRuntime.PendingConfigs = {}
 
--- 1. AcceptInput: trigger_hurt instant tick (filter-aware), player_speedmod, VScript auto-primitives, strip/aura blocks
+local THROWABLE_KEYS = {
+    weapon_hegrenade = "weapon_hegrenade",
+    weapon_flashbang = "weapon_flashbang",
+    weapon_smokegrenade = "weapon_smokegrenade",
+    weapon_molotov = "weapon_molotov",
+    weapon_incgrenade = "weapon_molotov",
+    weapon_decoy = "weapon_decoy",
+}
+local EQUIP_GRENADES_BY_NAME = {}
+
+local function syncEquipGrenadeCache(ent)
+    local tn = ent._aihammer_tname
+    if not tn or tn == "" or not istable(ent._aihammer_grenades) then return end
+    EQUIP_GRENADES_BY_NAME[tn] = EQUIP_GRENADES_BY_NAME[tn] or {}
+    for fam, _ in pairs(ent._aihammer_grenades) do
+        EQUIP_GRENADES_BY_NAME[tn][fam] = true
+    end
+end
+
+-- Capture dynamic weapon_* keyvalues on game_player_equip at map load (persists across point_template ForceSpawn clones by targetname)
+hook.Add("EntityKeyValue", "AIHammerRuntime_CaptureEquipGrenades", function(ent, key, value)
+    if not IsValid(ent) or ent:GetClass() ~= "game_player_equip" then return end
+    local kl = string.lower(tostring(key or ""))
+    if kl == "targetname" then
+        ent._aihammer_tname = string.lower(tostring(value or ""))
+        syncEquipGrenadeCache(ent)
+        return
+    end
+    local family = THROWABLE_KEYS[kl]
+    if family and (tonumber(value) or 0) > 0 then
+        ent._aihammer_grenades = ent._aihammer_grenades or {}
+        ent._aihammer_grenades[family] = true
+        syncEquipGrenadeCache(ent)
+    end
+end)
+
+-- 1. AcceptInput: universal grenade equip bridge, trigger_hurt instant tick (filter-aware), player_speedmod, VScript auto-primitives, strip/aura blocks
 hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, activator, caller, value)
-    local cfg = getActiveConfig()
-    if not cfg or not IsValid(ent) then return end
+    if not IsValid(ent) then return end
     local cls = ent:GetClass()
     local nm = string.lower(ent:GetName() or "")
     local inp = string.lower(inputName or "")
+    local cfg = getActiveConfig()
+
+    -- 1f. Map-agnostic throwable game_player_equip bridge (runs even without per-map config)
+    if cls == "game_player_equip" and inp == "use" and IsValid(activator) and activator:IsPlayer() and activator:Alive() then
+        local families = {}
+        local cached = (nm ~= "" and EQUIP_GRENADES_BY_NAME[nm]) or nil
+        if istable(ent._aihammer_grenades) then
+            for fam, _ in pairs(ent._aihammer_grenades) do
+                table.insert(families, fam)
+            end
+        elseif istable(cached) then
+            for fam, _ in pairs(cached) do
+                table.insert(families, fam)
+            end
+        elseif cfg and cfg.grenadeEquips and istable(cfg.grenadeEquips[nm]) then
+            for _, gcls in ipairs(cfg.grenadeEquips[nm]) do
+                table.insert(families, THROWABLE_KEYS[gcls] or gcls)
+            end
+        end
+        if #families > 0 then
+            local now = CurTime()
+            local cdKey = (nm ~= "" and nm or tostring(ent:EntIndex())) .. "#" .. tostring(activator:EntIndex())
+            activator._aihammer_grenade_cd = activator._aihammer_grenade_cd or {}
+            if (activator._aihammer_grenade_cd[cdKey] or 0) <= now then
+                activator._aihammer_grenade_cd[cdKey] = now + 0.5
+                local gm = GAMEMODE or GM
+                for _, family in ipairs(families) do
+                    local existing = gm and isfunction(gm.FindThrowableWeaponByFamily) and gm:FindThrowableWeaponByFamily(activator, family) or nil
+                    if IsValid(existing) then
+                        if isfunction(gm.NormalizeThrowableWeaponAmmo) then
+                            gm:NormalizeThrowableWeaponAmmo(activator, existing)
+                        end
+                    else
+                        local given = nil
+                        if gm and isfunction(gm.GiveThrowableWeapon) then
+                            local ok, w = gm:GiveThrowableWeapon(activator, family)
+                            if ok and IsValid(w) then given = w end
+                        end
+                        if not IsValid(given) and gm and istable(gm.AlternativeWeaponClasses) and istable(gm.AlternativeWeaponClasses[family]) then
+                            for _, altClass in ipairs(gm.AlternativeWeaponClasses[family]) do
+                                if weapons.GetStored(altClass) ~= nil then
+                                    local w = activator:Give(altClass)
+                                    if IsValid(w) then
+                                        given = w
+                                        if isfunction(gm.NormalizeThrowableWeaponAmmo) then
+                                            gm:NormalizeThrowableWeaponAmmo(activator, w)
+                                        end
+                                        break
+                                    end
+                                end
+                            end
+                        end
+                        if not IsValid(given) then
+                            activator:Give(family)
+                        end
+                    end
+                end
+            end
+            return true
+        end
+    end
+
+    if not cfg then return end
 
     -- 1a. Block player_weaponstrip.Strip when tied to bridged artifacts
     if cls == "player_weaponstrip" and inp == "strip" then
@@ -452,10 +550,56 @@ hook.Add("Think", "AIHammerRuntime_PhysParentedHurtTick", function()
     end
 end)
 
+-- 8. Universal proximity-gated point_camera activation (eliminates idle dual-scene render FPS drops)
+local MONITOR_ENTITIES = {}
+local CAMERA_ENTITIES = {}
+local LAST_MONITOR_CHECK = 0
+local MONITOR_ACTIVE_STATE = nil
+local MONITOR_ACTIVATE_RADIUS_SQR = 512 * 512
+
+local function rebuildMonitorCameras()
+    MONITOR_ENTITIES = ents.FindByClass("func_monitor") or {}
+    CAMERA_ENTITIES = ents.FindByClass("point_camera") or {}
+    MONITOR_ACTIVE_STATE = nil
+end
+
+hook.Add("Think", "AIHammerRuntime_ProximityMonitorTick", function()
+    if #MONITOR_ENTITIES == 0 or #CAMERA_ENTITIES == 0 then return end
+    local now = CurTime()
+    if now - LAST_MONITOR_CHECK < 0.5 then return end
+    LAST_MONITOR_CHECK = now
+
+    local nearAny = false
+    for _, ply in ipairs(player.GetAll()) do
+        if not IsValid(ply) or not ply:Alive() or ply:IsBot() then continue end
+        local ppos = ply:GetPos()
+        for _, mon in ipairs(MONITOR_ENTITIES) do
+            if IsValid(mon) and ppos:DistToSqr(mon:WorldSpaceCenter()) <= MONITOR_ACTIVATE_RADIUS_SQR then
+                nearAny = true
+                break
+            end
+        end
+        if nearAny then break end
+    end
+
+    if MONITOR_ACTIVE_STATE ~= nearAny then
+        MONITOR_ACTIVE_STATE = nearAny
+        local inputCmd = nearAny and "SetOn" or "SetOff"
+        for _, cam in ipairs(CAMERA_ENTITIES) do
+            if IsValid(cam) then
+                cam:Fire(inputCmd, "", 0)
+            end
+        end
+    end
+end)
+
 -- 6. Idempotent cleanup on spawn, death, and round reset
 hook.Add("InitPostEntity", "AIHammerRuntime_LockWeaponsInit", function()
     applyConstrainedWeaponPlacements()
-    timer.Simple(0.2, rebuildPhysParentedHurts)
+    timer.Simple(0.2, function()
+        rebuildPhysParentedHurts()
+        rebuildMonitorCameras()
+    end)
 end)
 hook.Add("PlayerSpawn", "AIHammerRuntime_ResetSpawn", clearPlayerState)
 hook.Add("PlayerDeath", "AIHammerRuntime_ResetDeath", clearPlayerState)
@@ -466,10 +610,14 @@ hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
     table.Empty(SPEEDMOD_PLAYERS)
     table.Empty(LAST_ATTACK2)
     applyConstrainedWeaponPlacements()
-    timer.Simple(0.2, rebuildPhysParentedHurts)
+    timer.Simple(0.2, function()
+        rebuildPhysParentedHurts()
+        rebuildMonitorCameras()
+    end)
 end)
 -- Also build immediately on hot-reload
 rebuildPhysParentedHurts()
+rebuildMonitorCameras()
 
 concommand.Add("ai_hammer_runtime_status", function(ply)
     if IsValid(ply) then return end

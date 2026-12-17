@@ -22,6 +22,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   auditAndRecoverMissingMapMaterials,
+  demoteDecorativeWorldSolidsToFuncDetail,
   downgradeVtf75Directory,
   ensureSkyboxAssets,
   enforceStrictAssetGate,
@@ -43,6 +44,7 @@ function parseArgs(argv) {
     syncGmod: false,
     fromDecompiled: false,
     strictGate: false,
+    optimizeDetail: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -55,6 +57,7 @@ function parseArgs(argv) {
     else if (a === "--sync-gmod") args.syncGmod = true;
     else if (a === "--from-decompiled") args.fromDecompiled = true;
     else if (a === "--strict-gate") args.strictGate = true;
+    else if (a === "--optimize-detail") args.optimizeDetail = true;
   }
   return args;
 }
@@ -124,7 +127,23 @@ function main() {
     targetBranch: "gmod-css",
     contentDirs: fs.existsSync(assetsDir) ? [assetsDir] : [],
   });
-  const finalVmfText = mig.vmfText || mig.migratedVmf || vmfText;
+  let finalVmfText = mig.vmfText
+    || mig.migratedVmf
+    || (mig.bytes ? Buffer.from(mig.bytes).toString("utf8") : vmfText);
+
+  let detailDemoteRes = null;
+  if (args.optimizeDetail) {
+    const dem = demoteDecorativeWorldSolidsToFuncDetail(finalVmfText, {
+      skipNodrawFacing: true,
+    });
+    if (dem && dem.vmfText && dem.demotedCount > 0) {
+      finalVmfText = dem.vmfText;
+    }
+    detailDemoteRes = {
+      demotedCount: dem?.demotedCount ?? 0,
+      keptCount: dem?.keptCount ?? 0,
+    };
+  }
   fs.writeFileSync(targetVmf, finalVmfText, "utf8");
 
   const ledger = {

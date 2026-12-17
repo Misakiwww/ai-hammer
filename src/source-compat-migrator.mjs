@@ -395,8 +395,14 @@ export function normalizeCsgoSubTickIoWindows(vmfText, { minWindowSec = 0.05 } =
           /^enable$/i.test(a.parts[1]) &&
           /^disable$/i.test(b.parts[1]);
 
-        if (isBhopTargetname || isEnableDisablePulse) {
-          const nextDelay = Number((a.delay + minWindowSec).toFixed(3));
+        const isUseKillPulse =
+          diff <= 0.025 &&
+          /^use$/i.test(a.parts[1]) &&
+          /^kill$/i.test(b.parts[1]);
+
+        if (isBhopTargetname || isEnableDisablePulse || isUseKillPulse) {
+          const gap = isUseKillPulse ? Math.max(minWindowSec, 0.1) : minWindowSec;
+          const nextDelay = Number((a.delay + gap).toFixed(3));
           b.parts[3] = String(nextDelay);
           b.delay = nextDelay;
           lines[b.idx] = `${b.pre}${b.parts.join(b.sep)}${b.suf}`;
@@ -620,6 +626,17 @@ export function auditBranchCompatibility(vmfInput, {
         if (CSGO_UNSUPPORTED_KEYVALUES.has(kl)) {
           unsupportedKeyvalues.push({ id, classname: cls, key: child.key, value: val });
         }
+        if (cls.startsWith("trigger_") && kl === "spawnflags") {
+          const sf = Number.parseInt(String(child.value || "").trim(), 10);
+          if (Number.isFinite(sf) && (sf & 4096) !== 0) {
+            const cleaned = sf & ~4096;
+            const repl = origLine.replace(`"${child.value}"`, `"${cleaned}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.triggerDisallowBotsStripped++;
+            continue;
+          }
+        }
+
         if (cls === "env_sun" && (kl === "material" || kl === "overlaymaterial")) {
           const valLower = String(child.value || "").replaceAll("\\", "/").toLowerCase();
           if (valLower.includes("nuke_sunflare") || valLower.includes("sunflare_001")) {
@@ -792,6 +809,7 @@ export function migrateVmfCompatibility(vmfInput, {
     modelsRemapped: 0,
     keyvaluesStripped: 0,
     ioInputsStripped: 0,
+    triggerDisallowBotsStripped: 0,
   };
   const luaBridgeHints = { vscripts: [], templateBrushSpawns: [], constrainedWeapons: [] };
   const downgradeLedger = [];
@@ -931,6 +949,17 @@ export function migrateVmfCompatibility(vmfInput, {
           edits.push({ start, end, replacement: "" });
           stats.keyvaluesStripped++;
           continue;
+        }
+
+        if (cls.startsWith("trigger_") && kl === "spawnflags") {
+          const sf = Number.parseInt(String(child.value || "").trim(), 10);
+          if (Number.isFinite(sf) && (sf & 4096) !== 0) {
+            const cleaned = sf & ~4096;
+            const repl = origLine.replace(`"${child.value}"`, `"${cleaned}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.triggerDisallowBotsStripped++;
+            continue;
+          }
         }
 
         if (cls === "env_sun" && (kl === "material" || kl === "overlaymaterial")) {
