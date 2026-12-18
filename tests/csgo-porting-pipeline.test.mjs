@@ -35,6 +35,8 @@ import {
   demoteDecorativeWorldSolidsToFuncDetail,
   findSolidIdsNearPointfile,
   auditAndRecoverMissingMapMaterials,
+  enforceStrictAssetGate,
+  recoverMdlMaterials,
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
@@ -1176,6 +1178,219 @@ entity { "id" "15" "classname" "logic_script" "targetname" "sc1" "vscripts" "sim
     assert.ok(cfg.luaText.includes('AIHammerRuntime.RegisterMap("test_runtime_map", CONFIG)'));
     assert.ok(cfg.luaText.includes("NEEDS_MANUAL_PORT"));
     assert.deepEqual(cfg.manualPortScripts, ["complex.nut"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Compat deduplicates repeated $envmap, handles {fence texture prefix, and strips mixed PLAYERCLIP on TOOLSSKYBOX", () => {
+  const vmt = '"LightmappedGeneric"\n{\n\t"$basetexture" "cs_havana/{fence3"\n\t"$envmap" "env_cubemap"\n\t"$envmap" "env_cubemap"\n}\n';
+  const dg = downgradeAdvancedCsgoVmt(vmt);
+  assert.equal(dg.changed, true);
+  assert.ok(dg.actions.includes("deduplicated_envmap"));
+  assert.equal(dg.vmtText.match(/\$envmap/gi)?.length, 1);
+
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-curly-"));
+  try {
+    mkdirSync(join(dir, "materials", "cs_havana"), { recursive: true });
+    writeFileSync(join(dir, "materials", "cs_havana", "{fence3.vmt"), dg.vmtText, "utf8");
+    const gateFail = enforceStrictAssetGate({
+      vmfText: 'world { "id" "1" "classname" "worldspawn" solid { "id" "2" side { "id" "3" "material" "cs_havana/{fence3" } side { "id" "4" "material" "0" } } }',
+      resolveAsset: (rel) => {
+        const abs = join(dir, rel);
+        return existsSync(abs) ? { found: true, content: readFileSync(abs) } : { found: false };
+      },
+    });
+    assert.equal(gateFail.missingVmts.length, 0);
+    assert.equal(gateFail.missingVtfs.length, 1);
+    assert.equal(gateFail.missingVtfs[0].path, "materials/cs_havana/{fence3.vtf");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const mixedSkyVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world',
+    '{',
+    '\t"id" "1"',
+    '\t"classname" "worldspawn"',
+    '\tsolid',
+    '\t{',
+    '\t\t"id" "10"',
+    '\t\tside { "id" "11" "material" "TOOLS/TOOLSSKYBOX" }',
+    '\t\tside { "id" "12" "material" "TOOLS/TOOLSPLAYERCLIP" }',
+    '\t}',
+    '\tsolid',
+    '\t{',
+    '\t\t"id" "20"',
+    '\t\tside { "id" "21" "material" "TOOLS/TOOLSPLAYERCLIP" }',
+    '\t}',
+    '}',
+  ].join("\n");
+  const mig = migrateVmfCompatibility(mixedSkyVmf, { targetBranch: "gmod-css" });
+  const out = Buffer.from(mig.bytes).toString("utf8");
+  assert.equal(mig.stats.skyboxClipFixed, 1);
+  assert.ok(!out.includes('"id" "12" "material" "TOOLS/TOOLSPLAYERCLIP"'));
+  assert.ok(out.includes('"id" "21" "material" "TOOLS/TOOLSPLAYERCLIP"'));
+});
+
+test("Compat replaces nukeblank/nuke_skydome even when ported, and recoverMdlMaterials handles empty cdDirs and $texture2", () => {
+  const skySemi = classifySemanticSkybox("nukeblank");
+  assert.equal(skySemi.category, "day");
+  assert.ok(skySemi.candidates.includes("sky_day01_01"));
+
+  const skydomeVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world',
+    '{',
+    '\t"id" "1"',
+    '\t"classname" "worldspawn"',
+    '\t"skyname" "nukeblank"',
+    '}',
+    'entity',
+    '{',
+    '\t"id" "2"',
+    '\t"classname" "prop_dynamic"',
+    '\t"model" "models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_skydome_001.mdl"',
+    '}',
+  ].join("\n");
+  const mig = migrateVmfCompatibility(skydomeVmf, {
+    targetBranch: "gmod-css",
+    portedModels: ["models/props/de_nuke/hr_nuke/nuke_skydome_001/nuke_skydome_001.mdl"],
+  });
+  const outVmf = Buffer.from(mig.bytes).toString("utf8");
+  assert.equal(mig.stats.skyboxUpgraded, 1);
+  assert.equal(mig.stats.skyboxPropsRemoved, 1);
+  assert.ok(outVmf.includes('"skyname" "sky_day01_01"'));
+  assert.ok(!outVmf.includes("nuke_skydome_001"));
+
+  // Build synthetic minimal v48 MDL buffer with cdCount=0 and 1 texture name containing leading slash
+  const texStr = "/models/props_urban/bench001\0";
+  const texEntryOff = 408;
+  const texStrOff = texEntryOff + 64;
+  const mdlBuf = Buffer.alloc(texStrOff + texStr.length);
+  mdlBuf.write("IDST", 0, "ascii");
+  mdlBuf.writeInt32LE(48, 4);
+  mdlBuf.writeInt32LE(1, 204); // texture_count
+  mdlBuf.writeInt32LE(texEntryOff, 208); // texture_offset
+  mdlBuf.writeInt32LE(0, 212); // cdtexture_count
+  mdlBuf.writeInt32LE(0, 216); // cdtexture_offset
+  mdlBuf.writeInt32LE(texStrOff - texEntryOff, texEntryOff); // relative name offset
+  mdlBuf.write(texStr, texStrOff, "latin1");
+
+  const vtfHeader = Buffer.alloc(64);
+  vtfHeader.write("VTF\0", 0, "ascii");
+  vtfHeader.writeUInt32LE(7, 4);
+  vtfHeader.writeUInt32LE(4, 8);
+  const vmtTwoTex = '"UnlitTwoTexture"\n{\n\t"$basetexture" "models/props_urban/bench001"\n\t"$texture2" "effects/cloud_overlay"\n}\n';
+  const assets = new Map([
+    ["materials/models/props_urban/bench001.vmt", Buffer.from(vmtTwoTex, "utf8")],
+    ["materials/models/props_urban/bench001.vtf", vtfHeader],
+    ["materials/effects/cloud_overlay.vtf", vtfHeader],
+  ]);
+
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-mdl-mat-"));
+  try {
+    const res = recoverMdlMaterials(mdlBuf, {
+      resolveCsgoAsset: (rel) => assets.has(rel) ? { found: true, content: assets.get(rel) } : { found: false },
+      outAssetDir: dir,
+    });
+    assert.deepEqual(res.missingMats, []);
+    assert.deepEqual(res.extractedMats, ["materials/models/props_urban/bench001.vmt"]);
+    assert.ok(res.written.includes("materials/effects/cloud_overlay.vtf"));
+    assert.ok(existsSync(join(dir, "materials/models/props_urban/bench001.vmt")));
+    assert.ok(existsSync(join(dir, "materials/models/props_urban/bench001.vtf")));
+    assert.ok(existsSync(join(dir, "materials/effects/cloud_overlay.vtf")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Hardening: brace-balanced skybox clip fix, scoped $envmap dedup, and onDisk VMT ref recovery", () => {
+  // 1. Space-indented & inline solid blocks must not mis-match across solids
+  const spaceVmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world {',
+    '  "id" "1"',
+    '  "classname" "worldspawn"',
+    '  solid { "id" "10" side { "id" "11" "material" "TOOLS/TOOLSSKYBOX" } side { "id" "12" "material" "TOOLS/TOOLSPLAYERCLIP" } }',
+    '  solid {',
+    '    "id" "20"',
+    '    side { "id" "21" "material" "TOOLS/TOOLSPLAYERCLIP" }',
+    '  }',
+    '}',
+  ].join("\n");
+  const mig = migrateVmfCompatibility(spaceVmf, { targetBranch: "gmod-css" });
+  const out = Buffer.from(mig.bytes).toString("utf8");
+  assert.equal(mig.stats.skyboxClipFixed, 1);
+  assert.ok(!out.includes('"id" "12" "material" "TOOLS/TOOLSPLAYERCLIP"'));
+  assert.ok(out.includes('"id" "21" "material" "TOOLS/TOOLSPLAYERCLIP"'));
+
+  // 2. Scoped $envmap dedup keeps sub-block $envmap intact while deduplicating same-block duplicates
+  const scopedVmt = [
+    '"Patch"',
+    '{',
+    '  "insert"',
+    '  {',
+    '    "$envmap" "env_cubemap"',
+    '    "$envmap" "env_cubemap"',
+    '  }',
+    '  "replace"',
+    '  {',
+    '    "$envmap" "env_cubemap"',
+    '  }',
+    '}',
+  ].join("\n");
+  const dg = downgradeAdvancedCsgoVmt(scopedVmt);
+  assert.equal(dg.changed, true);
+  assert.equal(dg.vmtText.match(/\$envmap/gi)?.length, 2);
+
+  // 3. recoverMdlMaterials recovers missing VTFs for an already-on-disk VMT without overwriting existing/target VTFs
+  const texStr = "models/props_urban/bench002\0";
+  const texEntryOff = 408;
+  const texStrOff = texEntryOff + 64;
+  const mdlBuf = Buffer.alloc(texStrOff + texStr.length);
+  mdlBuf.write("IDST", 0, "ascii");
+  mdlBuf.writeInt32LE(48, 4);
+  mdlBuf.writeInt32LE(1, 204);
+  mdlBuf.writeInt32LE(texEntryOff, 208);
+  mdlBuf.writeInt32LE(0, 212);
+  mdlBuf.writeInt32LE(0, 216);
+  mdlBuf.writeInt32LE(texStrOff - texEntryOff, texEntryOff);
+  mdlBuf.write(texStr, texStrOff, "latin1");
+
+  const vtfHeader = Buffer.alloc(64);
+  vtfHeader.write("VTF\0", 0, "ascii");
+  vtfHeader.writeUInt32LE(7, 4);
+  vtfHeader.writeUInt32LE(4, 8);
+  const customVtf = Buffer.from(vtfHeader);
+  customVtf[63] = 0x7f;
+
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-mdl-ondisk-"));
+  try {
+    mkdirSync(join(dir, "materials", "models", "props_urban"), { recursive: true });
+    writeFileSync(
+      join(dir, "materials", "models", "props_urban", "bench002.vmt"),
+      '"VertexLitGeneric"\n{\n\t"$basetexture" "models/props_urban/bench002"\n\t"$bumpmap" "models/props_urban/bench002_n"\n\t"$detail" "shared/target_detail"\n}\n',
+      "utf8"
+    );
+    writeFileSync(join(dir, "materials", "models", "props_urban", "bench002.vtf"), customVtf);
+
+    const csgoAssets = new Map([
+      ["materials/models/props_urban/bench002.vtf", vtfHeader],
+      ["materials/models/props_urban/bench002_n.vtf", vtfHeader],
+      ["materials/shared/target_detail.vtf", vtfHeader],
+    ]);
+    const res = recoverMdlMaterials(mdlBuf, {
+      resolveCsgoAsset: (rel) => csgoAssets.has(rel) ? { found: true, content: csgoAssets.get(rel) } : { found: false },
+      resolveTargetAsset: (rel) => rel === "materials/shared/target_detail.vtf" ? { found: true } : { found: false },
+      outAssetDir: dir,
+    });
+    assert.deepEqual(res.missingMats, []);
+    assert.ok(res.written.includes("materials/models/props_urban/bench002_n.vtf"));
+    assert.ok(!res.written.includes("materials/models/props_urban/bench002.vtf"));
+    assert.ok(!res.written.includes("materials/shared/target_detail.vtf"));
+    assert.equal(readFileSync(join(dir, "materials/models/props_urban/bench002.vtf"))[63], 0x7f);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

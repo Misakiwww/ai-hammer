@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, copyFileSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync, copyFileSync, unlinkSync, openSync, readSync, closeSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -406,6 +406,35 @@ export function downgradeAdvancedCsgoVmt(vmtText) {
     out = fixedEnvmap;
     actions.push("csgo_envmap_to_cubemap");
   }
+  // Deduplicate repeated "$envmap" keys within the same VMT block scope (prevents vbsp multiply defined error)
+  const blockSeenEnvmap = [false];
+  const dedupedLines = [];
+  let dedupedAny = false;
+  for (const rawLine of out.split(/\r?\n/)) {
+    const trimmed = rawLine.replace(/\/\/.*$/, "").trim();
+    if (/^"?\$envmap"?\s+/i.test(trimmed)) {
+      const top = blockSeenEnvmap.length - 1;
+      if (blockSeenEnvmap[top]) {
+        dedupedAny = true;
+        continue;
+      }
+      blockSeenEnvmap[top] = true;
+    }
+    dedupedLines.push(rawLine);
+    let inQuotes = false;
+    for (let i = 0; i < trimmed.length; i++) {
+      const ch = trimmed[i];
+      if (ch === '"' && trimmed[i - 1] !== "\\") inQuotes = !inQuotes;
+      else if (!inQuotes) {
+        if (ch === "{") blockSeenEnvmap.push(false);
+        else if (ch === "}" && blockSeenEnvmap.length > 1) blockSeenEnvmap.pop();
+      }
+    }
+  }
+  if (dedupedAny) {
+    out = dedupedLines.join("\n");
+    actions.push("deduplicated_envmap");
+  }
   return { changed: actions.length > 0, actions, vmtText: out };
 }
 
@@ -634,10 +663,11 @@ export function ensureSkyboxAssets({
   const missingVmtPaths = [];
   const wantedVpkPaths = [];
   const semanticCheck = classifySemanticSkybox(skyname);
+  const isCsgoBlankDome = skyname.toLowerCase() === "nukeblank";
   for (const face of SKYBOX_FACES) {
     const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
     const vmtFull = join(absDir, vmtRel);
-    let needsFix = !existsSync(vmtFull);
+    let needsFix = isCsgoBlankDome || !existsSync(vmtFull);
     if (!needsFix && semanticCheck.category !== "solid") {
       try {
         const existingTxt = readFileSync(vmtFull, "utf8");
@@ -653,19 +683,23 @@ export function ensureSkyboxAssets({
     return { schema: PORTING_EXTENSIONS_SCHEMA, skyname, status: "ALREADY_PRESENT", recoveredCount: 0, synthesizedFaces: 0 };
   }
 
-  // First try recovering exact original skybox from local Steam VPKs (GMod / CS:S / HL2 / CS:GO)
-  const vpkRes = recoverMissingAssetsFromLocalVpks({
-    missingPaths: wantedVpkPaths,
-    extraVpkDirs,
-    outAssetDir: absDir,
-    dryRun,
-  });
+  // First try recovering exact original skybox from local Steam VPKs (skip CS:GO nukeblank blank dome)
+  const vpkRes = isCsgoBlankDome
+    ? { recovered: [], recoveredCount: 0, stillMissing: wantedVpkPaths }
+    : recoverMissingAssetsFromLocalVpks({
+        missingPaths: wantedVpkPaths,
+        extraVpkDirs,
+        outAssetDir: absDir,
+        dryRun,
+      });
 
   // Check which faces are still missing after exact VPK recovery
-  const stillMissingFaces = SKYBOX_FACES.filter((face) => {
-    const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
-    return !existsSync(join(absDir, vmtRel)) && !vpkRes.recovered.some((r) => r.path === vmtRel.toLowerCase());
-  });
+  const stillMissingFaces = isCsgoBlankDome
+    ? [...SKYBOX_FACES]
+    : SKYBOX_FACES.filter((face) => {
+        const vmtRel = `materials/skybox/${skyname}${face}.vmt`;
+        return !existsSync(join(absDir, vmtRel)) && !vpkRes.recovered.some((r) => r.path === vmtRel.toLowerCase());
+      });
 
   if (stillMissingFaces.length === 0) {
     return {
@@ -696,6 +730,12 @@ export function ensureSkyboxAssets({
       );
       if (hasAllVtf) {
         if (!dryRun) {
+          recoverMissingAssetsFromLocalVpks({
+            missingPaths: candPaths,
+            extraVpkDirs,
+            outAssetDir: absDir,
+            dryRun: false,
+          });
           for (const face of stillMissingFaces) {
             const vmtPath = join(absDir, "materials", "skybox", `${skyname}${face}.vmt`);
             mkdirSync(dirname(vmtPath), { recursive: true });
@@ -1121,8 +1161,8 @@ export function findSolidIdsNearPointfile(vmfText, pointfileText, {
   return hits;
 }
 
-const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture)"?\s+"?([^"\s{}]+)"?/gim;
-const VMT_INCLUDE_KEY_RE = /^\s*"?(?:include|\$fallbackmaterial|\$bottommaterial)"?\s+"?([^"\s{}]+)"?/gim;
+const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|texture2|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture|phongexponenttexture|lightwarptexture|ambientoccltexture|masks1|masks2)"?\s+"?([^"\s]+)"?/gim;
+const VMT_INCLUDE_KEY_RE = /^\s*"?(?:include|\$fallbackmaterial|\$bottommaterial)"?\s+"?([^"\s]+)"?/gim;
 
 function listVpkEntrySet(dirVpkPath) {
   const entries = new Set();
@@ -1222,7 +1262,31 @@ export function auditAndRecoverMissingMapMaterials({
   const recoveredMaterials = new Set();
   const visitedVmts = new Set();
 
-  let frontierVmts = new Set(missingVmts);
+  // Also inspect already-existing VMTs in assetDir so missing referenced VTFs/includes get recovered
+  const existingWantVtfs = new Set();
+  const existingNextVmts = new Set();
+  if (assetDir) {
+    for (const mat of mats) {
+      const rel = `materials/${mat}.vmt`;
+      if (missingVmts.has(rel)) continue;
+      const localVmt = join(assetDir, rel);
+      if (!existsSync(localVmt)) continue;
+      visitedVmts.add(rel);
+      const refs = extractVmtReferencedAssets(readFileSync(localVmt, "utf8"));
+      for (const iv of refs.vmts) if (!visitedVmts.has(iv) && !hasInAssetOrTarget(iv)) existingNextVmts.add(iv);
+      for (const tf of refs.vtfs) if (!hasInAssetOrTarget(tf)) existingWantVtfs.add(tf);
+    }
+  }
+  if (existingWantVtfs.size > 0) {
+    for (const vp of srcVpks) {
+      if (existingWantVtfs.size === 0 || !existsSync(vp)) break;
+      try {
+        recoveredFiles.push(...extractPathsFromVpk(vp, existingWantVtfs, assetDir, dryRun));
+      } catch { /* ignore */ }
+    }
+  }
+
+  let frontierVmts = new Set([...missingVmts, ...existingNextVmts]);
   for (let depth = 0; depth < 4 && frontierVmts.size > 0; depth++) {
     const wantVmts = new Set([...frontierVmts].filter((v) => !visitedVmts.has(v) && !hasInAssetOrTarget(v)));
     if (wantVmts.size === 0) break;
@@ -1387,7 +1451,7 @@ export function enforceStrictAssetGate({
   const matSet = new Set();
   for (const m of text.matchAll(/"material"\s+"([^"]+)"/gi)) {
     const raw = m[1].trim().replaceAll("\\", "/").toLowerCase();
-    if (!raw || raw.startsWith("tools/")) continue;
+    if (!raw || /^\d+$/.test(raw) || raw.startsWith("tools/")) continue;
     matSet.add(raw);
   }
   const checkedVtf = new Set();
@@ -1487,11 +1551,110 @@ function parseMdlMaterialsQuick(buf) {
   if (count > 0 && count <= 256 && texIdx >= 408 && texIdx + count * 64 <= buf.length) {
     for (let i = 0; i < count; i++) {
       const base = texIdx + i * 64;
-      const name = readStr(base + buf.readInt32LE(base)).replaceAll("\\", "/");
+      const name = readStr(base + buf.readInt32LE(base)).replaceAll("\\", "/").replace(/^\/+/, "");
       if (name) texNames.push(name);
     }
   }
   return { cdDirs, texNames };
+}
+
+export function recoverMdlMaterials(mdlBuf, {
+  resolveCsgoAsset,
+  resolveTargetAsset = null,
+  outAssetDir = null,
+  dryRun = false,
+} = {}) {
+  const { cdDirs, texNames } = parseMdlMaterialsQuick(mdlBuf);
+  const dirsToTry = [...new Set([...(cdDirs.includes("") ? cdDirs : [...cdDirs, ""]), "models/"])];
+  const extractedMats = [];
+  const missingMats = [];
+  const written = [];
+  const seenVmts = new Set();
+  const seenVtfs = new Set();
+  const absOut = outAssetDir ? resolve(outAssetDir) : null;
+
+  const writeOut = (rel, data) => {
+    if (!dryRun && absOut) {
+      const dst = join(absOut, rel);
+      mkdirSync(dirname(dst), { recursive: true });
+      writeFileSync(dst, data);
+    }
+    written.push(rel);
+  };
+
+  const inspectVmtRefs = (vmtText, depth) => {
+    const refs = extractVmtReferencedAssets(vmtText);
+    for (const incVmt of refs.vmts) {
+      const normInc = incVmt.replace(/\/+/g, "/").toLowerCase();
+      if (seenVmts.has(normInc)) continue;
+      const incOnDisk = absOut && existsSync(join(absOut, normInc));
+      if (incOnDisk) {
+        seenVmts.add(normInc);
+        inspectVmtRefs(readFileSync(join(absOut, normInc), "utf8"), depth + 1);
+      } else if (!resolveTargetAsset?.(normInc)?.found) {
+        processVmtRel(normInc, depth + 1);
+      }
+    }
+    for (const vtfRel of refs.vtfs) {
+      const normVtf = vtfRel.replace(/\/+/g, "/").toLowerCase();
+      if (seenVtfs.has(normVtf)) continue;
+      seenVtfs.add(normVtf);
+      if ((absOut && existsSync(join(absOut, normVtf))) || resolveTargetAsset?.(normVtf)?.found) {
+        continue;
+      }
+      const th = resolveCsgoAsset(normVtf);
+      if (th?.found && th.content) {
+        const vtfDg = downgradeVtf75Buffer(th.content);
+        writeOut(normVtf, vtfDg.buffer);
+      }
+    }
+  };
+
+  const processVmtRel = (vmtRel, depth = 0) => {
+    const normVmt = vmtRel.replace(/\/+/g, "/").toLowerCase();
+    if (depth > 4 || seenVmts.has(normVmt)) return true;
+    const vh = resolveCsgoAsset(normVmt);
+    if (!vh?.found || !vh.content) return false;
+    seenVmts.add(normVmt);
+
+    const rawText = Buffer.from(vh.content).toString("utf8");
+    const dg = downgradeAdvancedCsgoVmt(rawText);
+    const finalVmt = dg.changed ? dg.vmtText : rawText;
+    writeOut(normVmt, Buffer.from(finalVmt, "utf8"));
+    extractedMats.push(normVmt);
+
+    inspectVmtRefs(finalVmt, depth);
+    return true;
+  };
+
+  for (const name of texNames) {
+    let found = false;
+    for (const cd of dirsToTry) {
+      const candidate = `materials/${cd}${name}.vmt`.replace(/\/+/g, "/").toLowerCase();
+      const onDisk = absOut && existsSync(join(absOut, candidate));
+      if (onDisk) {
+        if (!seenVmts.has(candidate)) {
+          seenVmts.add(candidate);
+          inspectVmtRefs(readFileSync(join(absOut, candidate), "utf8"), 0);
+        }
+        found = true;
+        break;
+      }
+      const inTarget = resolveTargetAsset?.(candidate)?.found;
+      if (inTarget) {
+        found = true;
+        break;
+      }
+      if (processVmtRel(candidate, 0)) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      missingMats.push(name);
+    }
+  }
+  return { extractedMats, missingMats, written };
 }
 
 /**
@@ -1502,6 +1665,7 @@ function parseMdlMaterialsQuick(buf) {
  */
 export function extractAndPortCsgoModel(mdlRelPath, {
   resolveCsgoAsset,
+  resolveTargetAsset = null,
   outAssetDir,
   dryRun = false,
 } = {}) {
@@ -1542,48 +1706,211 @@ export function extractAndPortCsgoModel(mdlRelPath, {
     writeOut(stem + ".dx80.vtx", dx90Buf);
   }
 
-  // Extract & downgrade all VMT + VTF textures referenced by this MDL
-  const { cdDirs, texNames } = parseMdlMaterialsQuick(mdlBuf);
-  const dirsToTry = cdDirs.length ? cdDirs : [""];
-  const extractedMats = [];
-  const missingMats = [];
-  for (const name of texNames) {
-    let foundVmt = null;
-    for (const cd of dirsToTry) {
-      const vmtRel = `materials/${cd}${name}.vmt`.replace(/\/+/g, "/").toLowerCase();
-      const vh = resolveCsgoAsset(vmtRel);
-      if (vh?.found && vh.content) {
-        foundVmt = { rel: vmtRel, content: Buffer.from(vh.content).toString("utf8") };
-        break;
-      }
-    }
-    if (!foundVmt) {
-      missingMats.push(name);
-      continue;
-    }
-    const dg = downgradeAdvancedCsgoVmt(foundVmt.content);
-    const finalVmt = dg.changed ? dg.vmtText : foundVmt.content;
-    writeOut(foundVmt.rel, Buffer.from(finalVmt, "utf8"));
-    extractedMats.push(foundVmt.rel);
-
-    const refs = extractVmtReferencedAssets(finalVmt);
-    for (const vtfRel of refs.vtfs) {
-      const th = resolveCsgoAsset(vtfRel);
-      if (th?.found && th.content) {
-        const vtfDg = downgradeVtf75Buffer(th.content);
-        writeOut(vtfRel, vtfDg.buffer);
-      }
-    }
-  }
+  // Extract & downgrade all VMT + VTF textures referenced by this MDL (including Patch/include chains)
+  const matRes = recoverMdlMaterials(mdlBuf, {
+    resolveCsgoAsset,
+    resolveTargetAsset,
+    outAssetDir,
+    dryRun,
+  });
 
   return {
     ok: true,
     path: normMdl,
     fromVersion: origVer,
     toVersion: origVer >= 49 ? 48 : origVer,
-    writtenCount: written.length,
-    extractedMats,
-    missingMats,
+    writtenCount: written.length + matRes.written.length,
+    extractedMats: matRes.extractedMats,
+    missingMats: matRes.missingMats,
+  };
+}
+
+export function buildCachedVpkResolver(vpkPaths) {
+  const index = new Map();
+  for (const dirVpkPath of vpkPaths) {
+    if (!existsSync(dirVpkPath)) continue;
+    let buf;
+    try {
+      buf = readFileSync(dirVpkPath);
+    } catch {
+      continue;
+    }
+    if (buf.length < 12 || buf.readUInt32LE(0) !== 0x55aa1234) continue;
+    const ver = buf.readUInt32LE(4);
+    const treeSize = buf.readUInt32LE(8);
+    const headerSize = ver === 1 ? 12 : ver === 2 ? 28 : 0;
+    if (!headerSize || headerSize + treeSize > buf.length) continue;
+
+    const basePrefix = dirVpkPath.slice(0, -"_dir.vpk".length);
+    let pos = headerSize;
+    const treeEnd = headerSize + treeSize;
+    while (pos < treeEnd) {
+      const extR = readCString(buf, pos);
+      pos = extR.next;
+      if (!extR.str) break;
+      while (pos < treeEnd) {
+        const dirR = readCString(buf, pos);
+        pos = dirR.next;
+        if (!dirR.str) break;
+        while (pos < treeEnd) {
+          const fileR = readCString(buf, pos);
+          pos = fileR.next;
+          if (!fileR.str) break;
+          if (pos + 18 > treeEnd) break;
+          const preloadBytes = buf.readUInt16LE(pos + 4);
+          const archiveIdx = buf.readUInt16LE(pos + 6);
+          const entryOff = buf.readUInt32LE(pos + 8);
+          const entryLen = buf.readUInt32LE(pos + 12);
+          const preloadStart = pos + 18;
+          pos = preloadStart + preloadBytes;
+
+          const normDir = dirR.str === " " ? "" : `${dirR.str}/`;
+          const fullRel = `${normDir}${fileR.str}.${extR.str}`.replaceAll("\\", "/").toLowerCase();
+          if (!index.has(fullRel)) {
+            index.set(fullRel, {
+              dirBuf: buf,
+              headerSize,
+              treeSize,
+              basePrefix,
+              preloadBytes,
+              preloadStart,
+              archiveIdx,
+              entryOff,
+              entryLen,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    has(relPath) {
+      const norm = String(relPath || "").replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+      return index.has(norm);
+    },
+    resolve(relPath) {
+      const norm = String(relPath || "").replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+      const rec = index.get(norm);
+      if (!rec) return { found: false };
+      const chunks = [];
+      if (rec.preloadBytes > 0) {
+        chunks.push(rec.dirBuf.subarray(rec.preloadStart, rec.preloadStart + rec.preloadBytes));
+      }
+      if (rec.entryLen > 0) {
+        if (rec.archiveIdx === 0x7fff) {
+          const absOff = rec.headerSize + rec.treeSize + rec.entryOff;
+          chunks.push(rec.dirBuf.subarray(absOff, absOff + rec.entryLen));
+        } else {
+          const archPath = `${rec.basePrefix}_${String(rec.archiveIdx).padStart(3, "0")}.vpk`;
+          if (!existsSync(archPath)) return { found: false };
+          const sliceBuf = Buffer.allocUnsafe(rec.entryLen);
+          const fd = openSync(archPath, "r");
+          try {
+            const bytesRead = readSync(fd, sliceBuf, 0, rec.entryLen, rec.entryOff);
+            chunks.push(bytesRead === rec.entryLen ? sliceBuf : sliceBuf.subarray(0, bytesRead));
+          } finally {
+            closeSync(fd);
+          }
+        }
+      }
+      return { found: true, content: Buffer.concat(chunks) };
+    },
+  };
+}
+
+/**
+ * Scan VMF model references, downgrade any existing v49+ MDLs inside `assetDir`,
+ * and extract + port any missing CS:GO models (.mdl/.vvd/.vtx/.phy + VMT/VTF) from
+ * local CS:GO Legacy / CS:S VPKs so no `ERROR` models or v49 blockers remain.
+ */
+export function recoverAndPortCsgoModels({
+  vmfText = "",
+  assetDir,
+  targetVpks = null,
+  sourceVpks = null,
+  extraVpkDirs = [],
+  dryRun = false,
+} = {}) {
+  const allVpks = discoverLocalSteamVpks(extraVpkDirs);
+  const tgtVpks = targetVpks ?? allVpks.filter((p) => /garrysmod|half-life 2|counter-strike source/i.test(p));
+  const srcVpks = sourceVpks ?? allVpks.filter((p) => /csgo legacy|counter-strike global offensive/i.test(p));
+
+  const targetResolver = buildCachedVpkResolver(tgtVpks);
+  const csgoResolver = buildCachedVpkResolver(srcVpks);
+
+  const mdlSet = new Set();
+  for (const m of String(vmfText || "").matchAll(/"model"\s+"([^"]+\.mdl)"/gi)) {
+    const norm = m[1].trim().replaceAll("\\", "/").replace(/^\.\//, "").toLowerCase();
+    if (norm) mdlSet.add(norm);
+  }
+
+  const portedModels = [];
+  const extractedModels = [];
+  const downgradedExistingModels = [];
+  const missingModels = [];
+  let writtenCount = 0;
+
+  for (const mdlRel of [...mdlSet].sort()) {
+    const localMdl = assetDir ? join(resolve(assetDir), mdlRel) : null;
+    if (localMdl && existsSync(localMdl)) {
+      const buf = Buffer.from(readFileSync(localMdl));
+      if (buf.length >= 8 && buf.toString("ascii", 0, 4) === "IDST") {
+        const ver = buf.readInt32LE(4);
+        if (ver >= 49) {
+          buf.writeInt32LE(48, 4);
+          if (!dryRun) writeFileSync(localMdl, buf);
+          downgradedExistingModels.push({ path: mdlRel, fromVersion: ver, toVersion: 48 });
+        }
+        // Ensure .dx80.vtx exists and any missing model materials are recovered
+        const stem = mdlRel.slice(0, -4);
+        if (assetDir && !dryRun) {
+          const dx90 = join(resolve(assetDir), stem + ".dx90.vtx");
+          const dx80 = join(resolve(assetDir), stem + ".dx80.vtx");
+          if (existsSync(dx90) && !existsSync(dx80)) {
+            copyFileSync(dx90, dx80);
+          }
+        }
+        const matRes = recoverMdlMaterials(buf, {
+          resolveCsgoAsset: (rel) => csgoResolver.resolve(rel),
+          resolveTargetAsset: (rel) => targetResolver.resolve(rel),
+          outAssetDir: assetDir,
+          dryRun,
+        });
+        writtenCount += matRes.written.length;
+        portedModels.push(mdlRel);
+        continue;
+      }
+    }
+
+    if (targetResolver.has(mdlRel)) {
+      continue;
+    }
+
+    const res = extractAndPortCsgoModel(mdlRel, {
+      resolveCsgoAsset: (rel) => csgoResolver.resolve(rel),
+      resolveTargetAsset: (rel) => targetResolver.resolve(rel),
+      outAssetDir: assetDir,
+      dryRun,
+    });
+    if (res.ok) {
+      extractedModels.push(res);
+      portedModels.push(mdlRel);
+      writtenCount += res.writtenCount;
+    } else {
+      missingModels.push({ path: mdlRel, reason: res.reason });
+    }
+  }
+
+  return {
+    schema: PORTING_EXTENSIONS_SCHEMA,
+    totalReferenced: mdlSet.size,
+    portedModels,
+    extractedModels,
+    downgradedExistingModels,
+    missingModels,
+    writtenCount,
+    ok: missingModels.length === 0,
   };
 }
 

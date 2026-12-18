@@ -828,8 +828,8 @@ export function migrateVmfCompatibility(vmfInput, {
       luaBridgeHints.vscripts.push({ id, classname: cls, targetname, scripts: vs.split(/\s+/).filter(Boolean) });
     }
 
-    // 1. Remove CS:GO-only entity classes, unsupported weapon entities, or unported CS:GO-only 3D skydome props
-    if (stripUnsupportedEntities && (isRemovedClassname(cls) || (CSGO_REMOVE_SKYBOX_MODELS.has(normEntModel) && !portedSet.has(normEntModel)))) {
+    // 1. Remove CS:GO-only entity classes, unsupported weapon entities, or CS:GO-only 3D skydome props
+    if (stripUnsupportedEntities && (isRemovedClassname(cls) || CSGO_REMOVE_SKYBOX_MODELS.has(normEntModel))) {
       let start = ent.span[0];
       let end = ent.span[1];
       while (end < text.length && (text[end] === "\r" || text[end] === "\n")) end++;
@@ -1020,6 +1020,88 @@ export function migrateVmfCompatibility(vmfInput, {
     outText = gc.vmfText;
     grenadeClipNormalized = { pureClipSolids: gc.pureClipSolids, mixedNodrawSolids: gc.mixedNodrawSolids };
   }
+  let skyboxClipFixed = 0;
+  if (!dryRun && /tools\/toolsplayerclip/i.test(outText) && /tools\/toolsskybox/i.test(outText)) {
+    const worldOpen = outText.indexOf("{", outText.search(/(?:^|\r?\n)world\s*\{/));
+    if (worldOpen >= 0) {
+      let d = 0, iq = false, worldEnd = -1;
+      for (let i = worldOpen; i < outText.length; i++) {
+        const ch = outText[i];
+        if (ch === '"' && outText[i - 1] !== "\\") iq = !iq;
+        else if (!iq) {
+          if (ch === "{") d++;
+          else if (ch === "}") { d--; if (d === 0) { worldEnd = i; break; } }
+        }
+      }
+      if (worldEnd > worldOpen) {
+        const worldSlice = outText.slice(worldOpen, worldEnd + 1);
+        const parts = [];
+        let cursor = 0;
+        let depth = 0;
+        let inQuotes = false;
+        for (let i = 0; i < worldSlice.length; i++) {
+          const ch = worldSlice[i];
+          if (ch === '"' && worldSlice[i - 1] !== "\\") {
+            inQuotes = !inQuotes;
+            continue;
+          }
+          if (inQuotes) continue;
+          if (ch === "{") {
+            depth++;
+            continue;
+          }
+          if (ch === "}") {
+            depth--;
+            continue;
+          }
+          if (depth === 1 && worldSlice.startsWith("solid", i)) {
+            const prevCh = i > 0 ? worldSlice[i - 1] : " ";
+            const afterWord = worldSlice[i + 5] || "";
+            if (!/[A-Za-z0-9_]/.test(prevCh) && /[\s{]/.test(afterWord)) {
+              let openIdx = i + 5;
+              while (openIdx < worldSlice.length && /\s/.test(worldSlice[openIdx])) openIdx++;
+              if (worldSlice[openIdx] === "{") {
+                let sd = 0, siq = false, closeIdx = -1;
+                for (let j = openIdx; j < worldSlice.length; j++) {
+                  const sc = worldSlice[j];
+                  if (sc === '"' && worldSlice[j - 1] !== "\\") siq = !siq;
+                  else if (!siq) {
+                    if (sc === "{") sd++;
+                    else if (sc === "}") { sd--; if (sd === 0) { closeIdx = j; break; } }
+                  }
+                }
+                if (closeIdx > openIdx) {
+                  const solidBlock = worldSlice.slice(i, closeIdx + 1);
+                  if (/TOOLS\/TOOLSPLAYERCLIP/i.test(solidBlock) && /TOOLS\/TOOLSSKYBOX/i.test(solidBlock)) {
+                    skyboxClipFixed++;
+                    parts.push(worldSlice.slice(cursor, i));
+                    parts.push(solidBlock.replace(/TOOLS\/TOOLSPLAYERCLIP/gi, "TOOLS/TOOLSSKYBOX"));
+                    cursor = closeIdx + 1;
+                  }
+                  i = closeIdx;
+                }
+              }
+            }
+          }
+        }
+        if (skyboxClipFixed > 0) {
+          parts.push(worldSlice.slice(cursor));
+          outText = outText.slice(0, worldOpen) + parts.join("") + outText.slice(worldEnd + 1);
+        }
+      }
+    }
+  }
+  let skyboxUpgraded = false;
+  if (!dryRun && /"skyname"\s+"nukeblank"/i.test(outText)) {
+    outText = outText.replace(/"skyname"\s+"nukeblank"/i, '"skyname" "sky_day01_01"');
+    skyboxUpgraded = true;
+    downgradeLedger.push({
+      kind: "skybox_upgraded",
+      id: "world",
+      from: "nukeblank",
+      to: "sky_day01_01",
+    });
+  }
   let lightingCalibration = null;
   if (!dryRun && calibrateLighting) {
     const cal = calibrateCsgoLightingForGmod(outText);
@@ -1042,8 +1124,8 @@ export function migrateVmfCompatibility(vmfInput, {
     schema: COMPAT_MIGRATOR_SCHEMA,
     targetBranch,
     dryRun,
-    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
-    stats,
+    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
+    stats: { ...stats, skyboxClipFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
     luaBridgeHints,
     downgradeLedger,
     ...(grenadeClipNormalized ? { grenadeClipNormalized } : {}),

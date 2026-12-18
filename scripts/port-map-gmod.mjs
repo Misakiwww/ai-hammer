@@ -22,12 +22,19 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   auditAndRecoverMissingMapMaterials,
+  buildCachedVpkResolver,
   demoteDecorativeWorldSolidsToFuncDetail,
+  downgradeAdvancedCsgoVmt,
   downgradeVtf75Directory,
   ensureSkyboxAssets,
   enforceStrictAssetGate,
+  discoverLocalSteamVpks,
+  mergeStaticFuncIllusionaries,
+  recoverAndPortCsgoModels,
+  upgradeCutoutVmtsToAlphaTest,
 } from "../src/source-porting-extensions.mjs";
 import { migrateVmfCompatibility } from "../src/source-compat-migrator.mjs";
+import { tuneLightmapScales } from "../src/map-root-optimizer.mjs";
 import {
   discoverArtifactsAndAnchors,
   generateRuntimeMapConfigLua,
@@ -45,6 +52,7 @@ function parseArgs(argv) {
     fromDecompiled: false,
     strictGate: false,
     optimizeDetail: false,
+    optimizeFps: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -58,6 +66,10 @@ function parseArgs(argv) {
     else if (a === "--from-decompiled") args.fromDecompiled = true;
     else if (a === "--strict-gate") args.strictGate = true;
     else if (a === "--optimize-detail") args.optimizeDetail = true;
+    else if (a === "--optimize-fps") {
+      args.optimizeFps = true;
+      args.optimizeDetail = true;
+    }
   }
   return args;
 }
@@ -71,7 +83,7 @@ function collectVtfBuffers(assetsDir) {
       if (e.isDirectory()) walk(abs);
       else if (e.name.toLowerCase().endsWith(".vtf")) {
         const rel = path.relative(assetsDir, abs).replaceAll("\\", "/");
-        out.push({ path: rel, buffer: fs.readFileSync(abs).subarray(0, 64) });
+        out.push({ path: rel, content: fs.readFileSync(abs).subarray(0, 64) });
       }
     }
   }
@@ -79,10 +91,50 @@ function collectVtfBuffers(assetsDir) {
   return out;
 }
 
+function downgradeAllVmtsInDir(assetsDir, availableResolver = null) {
+  const matsRoot = path.join(assetsDir, "materials");
+  if (!fs.existsSync(matsRoot)) return { scanned: 0, changed: 0, strippedMissingBumps: 0 };
+  let scanned = 0;
+  let changed = 0;
+  let strippedMissingBumps = 0;
+  function walk(dir) {
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, e.name);
+      if (e.isDirectory()) walk(abs);
+      else if (e.name.toLowerCase().endsWith(".vmt")) {
+        scanned++;
+        let text = fs.readFileSync(abs, "utf8");
+        const dg = downgradeAdvancedCsgoVmt(text);
+        let didChange = dg.changed;
+        if (didChange) text = dg.vmtText;
+        if (availableResolver) {
+          const next = text.replace(/^([ \t]*"?\$(?:bumpmap2?|normalmap)"?\s+"?([^"\s}]+)"?[^\r\n]*\r?\n?)/gim, (full, _line, val) => {
+            const norm = val.replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vtf$/i, "").toLowerCase();
+            const rel = `materials/${norm}.vtf`;
+            if (!fs.existsSync(path.join(assetsDir, rel)) && !availableResolver.has(rel)) {
+              strippedMissingBumps++;
+              didChange = true;
+              return "";
+            }
+            return full;
+          });
+          text = next;
+        }
+        if (didChange) {
+          fs.writeFileSync(abs, text, "utf8");
+          changed++;
+        }
+      }
+    }
+  }
+  walk(matsRoot);
+  return { scanned, changed, strippedMissingBumps };
+}
+
 function main() {
   const args = parseArgs(process.argv);
   if (!args.mapDir || !args.mapName) {
-    console.error("Usage: node scripts/port-map-gmod.mjs --map-dir <dir> --map <name> [--from-decompiled] [--prep-only] [--onlyents] [--sync-gmod] [--no-compress] [--strict-gate]");
+    console.error("Usage: node scripts/port-map-gmod.mjs --map-dir <dir> --map <name> [--from-decompiled] [--prep-only] [--onlyents] [--sync-gmod] [--no-compress] [--strict-gate] [--optimize-detail] [--optimize-fps]");
     process.exit(2);
   }
 
@@ -100,16 +152,17 @@ function main() {
   const t0 = Date.now();
   let vmfText = fs.readFileSync(srcVmfPath, "utf8");
 
-  // Stage 1: Asset prep (VTF 7.5 -> 7.4, semantic HD skybox, missing materials)
-  const vtfRes = fs.existsSync(assetsDir)
-    ? downgradeVtf75Directory(assetsDir, { dryRun: false })
-    : { scanned: 0, downgraded: 0, files: [] };
-
-  const skyRes = ensureSkyboxAssets({
-    vmfText,
-    assetDir: assetsDir,
-    dryRun: false,
-  });
+  // Stage 1: Asset prep (CS:GO models v49->v48, semantic HD skybox, missing materials, VMT/VTF 7.5->7.4)
+  let modelPortRes = null;
+  try {
+    modelPortRes = recoverAndPortCsgoModels({
+      vmfText,
+      assetDir: assetsDir,
+      dryRun: false,
+    });
+  } catch (err) {
+    modelPortRes = { skipped: true, reason: err.message, portedModels: [] };
+  }
 
   let matRecoverRes = null;
   try {
@@ -122,14 +175,34 @@ function main() {
     matRecoverRes = { skipped: true, reason: err.message };
   }
 
-  // Stage 2: VMF compatibility migration (TOOLSGRENADECLIP, 66-tick IO, v_*->w_* weapon alignment, etc.)
+  // Stage 2: VMF compatibility migration (TOOLSGRENADECLIP, 66-tick IO, v_*->w_* weapon alignment, prop_static->prop_dynamic, nukeblank->sky_day01_01)
   const mig = migrateVmfCompatibility(vmfText, {
     targetBranch: "gmod-css",
+    portedModels: modelPortRes?.portedModels || [],
     contentDirs: fs.existsSync(assetsDir) ? [assetsDir] : [],
   });
   let finalVmfText = mig.vmfText
     || mig.migratedVmf
     || (mig.bytes ? Buffer.from(mig.bytes).toString("utf8") : vmfText);
+
+  // Ensure skybox assets match the migrated skyname (avoids generating orphaned nukeblank*.vmt files)
+  const skyRes = ensureSkyboxAssets({
+    vmfText: finalVmfText,
+    assetDir: assetsDir,
+    dryRun: false,
+  });
+
+  const allVpks = discoverLocalSteamVpks();
+  const tgtVpks = allVpks.filter((p) => /garrysmod|half-life 2|counter-strike source/i.test(p));
+  const targetResolver = buildCachedVpkResolver(tgtVpks);
+
+  const vmtRes = fs.existsSync(assetsDir) ? downgradeAllVmtsInDir(assetsDir, targetResolver) : { scanned: 0, changed: 0, strippedMissingBumps: 0 };
+  const cutoutRes = args.optimizeFps && fs.existsSync(assetsDir)
+    ? upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun: false })
+    : null;
+  const vtfRes = fs.existsSync(assetsDir)
+    ? downgradeVtf75Directory(assetsDir, { dryRun: false })
+    : { scanned: 0, downgraded: [], files: [] };
 
   let detailDemoteRes = null;
   if (args.optimizeDetail) {
@@ -144,16 +217,46 @@ function main() {
       keptCount: dem?.keptCount ?? 0,
     };
   }
+  let fpsOptRes = null;
+  if (args.optimizeFps) {
+    const illu = mergeStaticFuncIllusionaries(finalVmfText, { cellSize: 1024 });
+    if (illu?.vmfText) finalVmfText = illu.vmfText;
+    const lm = tuneLightmapScales(finalVmfText);
+    let lmApplied = false;
+    if (lm?.vmfText) {
+      finalVmfText = lm.vmfText;
+      lmApplied = true;
+    } else if (lm?.bytes) {
+      finalVmfText = Buffer.from(lm.bytes).toString("utf8");
+      lmApplied = true;
+    }
+    fpsOptRes = {
+      mergedIllusionaryGroups: illu?.mergedGroups ?? 0,
+      illusionariesRemoved: illu?.entitiesRemoved ?? 0,
+      cutoutVmtsUpgraded: cutoutRes?.upgraded ?? 0,
+      lightmapOptimized: lmApplied,
+      lightmapTunedFaces: lm?.tunedFaces ?? lm?.adjustedCount ?? 0,
+    };
+  }
   fs.writeFileSync(targetVmf, finalVmfText, "utf8");
 
   const ledger = {
     map: mapName,
     generatedAt: new Date().toISOString(),
     sourceVmf: srcVmfPath,
-    vtf75Downgraded: vtfRes.files || vtfRes.downgradedFiles || [],
-    vtf75Summary: { scanned: vtfRes.scanned ?? 0, downgraded: vtfRes.downgraded ?? 0 },
+    vtf75Downgraded: vtfRes.files || vtfRes.downgraded || [],
+    vtf75Summary: { scanned: vtfRes.scanned ?? 0, downgraded: (vtfRes.downgraded || vtfRes.files || []).length },
+    vmtDowngraded: vmtRes,
+    modelPorting: modelPortRes ? {
+      totalReferenced: modelPortRes.totalReferenced ?? 0,
+      extractedCount: modelPortRes.extractedModels?.length ?? 0,
+      downgradedExistingCount: modelPortRes.downgradedExistingModels?.length ?? 0,
+      missingCount: modelPortRes.missingModels?.length ?? 0,
+    } : null,
     skybox: skyRes,
     materialRecovery: matRecoverRes,
+    detailDemote: detailDemoteRes,
+    fpsOpt: fpsOptRes,
     migrationStats: mig.stats || mig.summary || null,
     downgradeLedger: mig.downgradeLedger || mig.changes || [],
   };
@@ -200,8 +303,12 @@ function main() {
   // Stage 4: Strict asset gate (VTF 7.5 residual check + asset existence)
   const vtfBuffers = fs.existsSync(assetsDir) ? collectVtfBuffers(assetsDir) : [];
   const resolveAsset = (rel) => {
-    const clean = String(rel || "").replaceAll("\\", "/").replace(/^\/+/, "");
-    return fs.existsSync(path.join(assetsDir, clean));
+    const clean = String(rel || "").replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+    const abs = path.join(assetsDir, clean);
+    if (fs.existsSync(abs)) {
+      return { found: true, content: fs.readFileSync(abs) };
+    }
+    return targetResolver.resolve(clean);
   };
   const gate = enforceStrictAssetGate({
     vmfText: finalVmfText,
