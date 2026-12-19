@@ -12,6 +12,12 @@ local ACTIVE_CONFIG = nil
 local SPEEDMOD_PLAYERS = {}
 local LAST_ATTACK2 = {}
 local LAST_AURA_TICK = 0
+local VEHICLE_STATE = {}
+local VEHICLE_LAST_USE = {}
+local VEHICLE_LAST_USE_KEY = {}
+local STRAFE_ACTIVE_UI = {}
+local STRAFE_LAST_LEFT = {}
+local STRAFE_LAST_RIGHT = {}
 
 local function currentMap()
     return string.lower(game.GetMap() or "")
@@ -41,13 +47,105 @@ local function applySpeedMod(ply, mult)
     ply:SetRunSpeed(math.floor(ply._aihammer_base_speed.run * m))
 end
 
+local function findSafeVehicleExitPos(ply, physbox)
+    if not IsValid(ply) then return nil end
+    local curPos = ply:GetPos()
+    if not IsValid(physbox) then return curPos end
+    local mins, maxs = physbox:WorldSpaceAABB()
+    if not mins or not maxs then return curPos end
+    local center = (mins + maxs) * 0.5
+    local halfX = (maxs.x - mins.x) * 0.5
+    local halfY = (maxs.y - mins.y) * 0.5
+    local candidates = {
+        Vector(center.x, maxs.y + 42, mins.z + 12),
+        Vector(center.x, mins.y - 42, mins.z + 12),
+        Vector(maxs.x + 42, center.y, mins.z + 12),
+        Vector(mins.x - 42, center.y, mins.z + 12),
+        Vector(center.x, center.y, maxs.z + 16),
+    }
+    local hullMin, hullMax = ply:GetHull()
+    for _, cand in ipairs(candidates) do
+        local tr = util.TraceHull({
+            start = cand + Vector(0, 0, 8),
+            endpos = cand,
+            mins = hullMin,
+            maxs = hullMax,
+            filter = { ply, physbox },
+            mask = MASK_PLAYERSOLID,
+        })
+        if not tr.StartSolid and not tr.AllSolid then
+            return tr.HitPos + Vector(0, 0, 4)
+        end
+    end
+    return Vector(center.x, center.y, maxs.z + 20)
+end
+
+local function exitGameUiVehicle(ply, opts)
+    if not IsValid(ply) then return false end
+    local st = VEHICLE_STATE[ply]
+    if not st then return false end
+    VEHICLE_STATE[ply] = nil
+    VEHICLE_LAST_USE[ply] = CurTime()
+
+    local physbox = st.physboxName and ents.FindByName(st.physboxName)[1] or nil
+    if st.kind == "drive" then
+        ply:SetParent(nil)
+        ply:SetMoveType(MOVETYPE_WALK)
+        if isfunction(ply.RemoveFlags) then
+            if FL_ATCONTROLS then ply:RemoveFlags(FL_ATCONTROLS) end
+            if FL_FROZEN then ply:RemoveFlags(FL_FROZEN) end
+        end
+        if isfunction(ply.Freeze) then ply:Freeze(false) end
+        if not (opts and opts.skipTeleport) and ply:Alive() then
+            local safePos = findSafeVehicleExitPos(ply, physbox)
+            if safePos then
+                ply:SetPos(safePos)
+                ply:SetVelocity(vector_origin)
+            end
+        end
+    end
+
+    if st.uiName and st.uiName ~= "" then
+        local ui = ents.FindByName(st.uiName)[1]
+        if IsValid(ui) then
+            ui:Fire("Deactivate", "", 0, ply, ply)
+        end
+    end
+
+    if st.buttonName and st.buttonName ~= "" then
+        local bname = st.buttonName
+        timer.Simple(0.05, function()
+            for _, b in ipairs(ents.FindByName(bname)) do
+                if IsValid(b) then b:Fire("Unlock", "", 0) end
+            end
+        end)
+    end
+
+    if not (opts and opts.skipWeaponRestore) and IsValid(st.savedWeapon) and ply:Alive() then
+        local wep = st.savedWeapon
+        timer.Simple(0, function()
+            if IsValid(ply) and ply:Alive() and IsValid(wep) then
+                ply:SetActiveWeapon(wep)
+            end
+        end)
+    end
+    return true
+end
+
 local function clearPlayerState(ply)
     if not IsValid(ply) then return end
+    if VEHICLE_STATE[ply] then
+        exitGameUiVehicle(ply, { skipWeaponRestore = true, skipTeleport = true })
+    end
     SPEEDMOD_PLAYERS[ply] = nil
     ply._aihammer_base_speed = nil
     ply._aihammer_attack2 = nil
     ply._aihammer_aura = nil
     LAST_ATTACK2[ply] = nil
+    VEHICLE_LAST_USE_KEY[ply] = nil
+    STRAFE_ACTIVE_UI[ply] = nil
+    STRAFE_LAST_LEFT[ply] = nil
+    STRAFE_LAST_RIGHT[ply] = nil
 end
 
 local function executeAction(act, ply)
@@ -217,6 +315,147 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
     end
 
     if not cfg then return end
+
+    -- 1g. Q43 + Q40 data-driven game_ui vehicle entry/exit, turret mutex, thruster block, and strafe tracking
+    if istable(cfg.gameUiVehicles) then
+        if inp == "activate" then
+            for _, vspec in pairs(cfg.gameUiVehicles) do
+                if istable(vspec.blockThrusters) then
+                    for _, thName in ipairs(vspec.blockThrusters) do
+                        if string.lower(thName) == nm then
+                            return true
+                        end
+                    end
+                end
+            end
+        elseif inp == "use" and IsValid(activator) and activator:IsPlayer() and activator:Alive() then
+            local matchedVehicle = nil
+            local matchedKind = nil
+            local matchedTurret = nil
+            for _, vspec in pairs(cfg.gameUiVehicles) do
+                local pbLow = string.lower(vspec.physboxName or "")
+                local dbLow = string.lower(vspec.driveButton or "")
+                if (pbLow ~= "" and nm == pbLow) or (dbLow ~= "" and nm == dbLow) then
+                    matchedVehicle = vspec
+                    matchedKind = "drive"
+                    break
+                end
+                if istable(vspec.turrets) then
+                    for _, tspec in ipairs(vspec.turrets) do
+                        if string.lower(tspec.buttonName or "") == nm then
+                            matchedVehicle = vspec
+                            matchedKind = "turret"
+                            matchedTurret = tspec
+                            break
+                        end
+                    end
+                end
+                if matchedVehicle then break end
+            end
+
+            if matchedVehicle then
+                local now = CurTime()
+                if VEHICLE_LAST_USE[activator] and (now - VEHICLE_LAST_USE[activator]) < 0.35 then
+                    return true
+                end
+                VEHICLE_LAST_USE[activator] = now
+
+                local cur = VEHICLE_STATE[activator]
+                if cur then
+                    -- Pressing Use on own active vehicle/turret exits cleanly; pressing another seat is rejected (mutex)
+                    if (matchedKind == "drive" and cur.kind == "drive" and cur.physboxName == matchedVehicle.physboxName)
+                        or (matchedKind == "turret" and cur.kind == "turret" and cur.buttonName == matchedTurret.buttonName) then
+                        exitGameUiVehicle(activator)
+                    end
+                    return true
+                end
+
+                -- Reject entry if another live driver already occupies the same seat
+                for otherPly, ost in pairs(VEHICLE_STATE) do
+                    if IsValid(otherPly) and otherPly:Alive() then
+                        if (matchedKind == "drive" and ost.kind == "drive" and ost.physboxName == matchedVehicle.physboxName)
+                            or (matchedKind == "turret" and ost.kind == "turret" and ost.buttonName == matchedTurret.buttonName) then
+                            return true
+                        end
+                    end
+                end
+
+                local savedWep = activator:GetActiveWeapon()
+                timer.Simple(0, function()
+                    if IsValid(activator) and VEHICLE_STATE[activator] then
+                        activator:SetActiveWeapon(NULL)
+                    end
+                end)
+
+                if matchedKind == "turret" then
+                    VEHICLE_STATE[activator] = {
+                        kind = "turret",
+                        physboxName = matchedVehicle.physboxName,
+                        buttonName = matchedTurret.buttonName,
+                        uiName = matchedTurret.uiName,
+                        enteredAt = now,
+                        savedWeapon = savedWep,
+                    }
+                    -- Allow native func_button OnPressed to activate turret game_ui & lock button
+                    return
+                end
+
+                local physbox = ents.FindByName(matchedVehicle.physboxName)[1]
+                if not IsValid(physbox) then return true end
+                local driveBtn = (matchedVehicle.driveButton ~= "" and ents.FindByName(matchedVehicle.driveButton)[1]) or nil
+                activator:SetParent(physbox)
+                local anchorOffset = nil
+                if IsValid(driveBtn) then
+                    anchorOffset = physbox:WorldToLocal(driveBtn:WorldSpaceCenter())
+                    activator:SetLocalPos(anchorOffset)
+                else
+                    anchorOffset = activator:GetLocalPos()
+                end
+                VEHICLE_STATE[activator] = {
+                    kind = "drive",
+                    physboxName = matchedVehicle.physboxName,
+                    buttonName = matchedVehicle.driveButton,
+                    uiName = matchedVehicle.driveUi,
+                    flightLift = matchedVehicle.flightLift == true,
+                    anchorDriver = matchedVehicle.anchorDriver == true,
+                    anchorOffset = anchorOffset,
+                    enteredAt = now,
+                    savedWeapon = savedWep,
+                }
+                if matchedVehicle.driveRelay and matchedVehicle.driveRelay ~= "" then
+                    local relay = ents.FindByName(matchedVehicle.driveRelay)[1]
+                    if IsValid(relay) then
+                        relay:Fire("Trigger", "", 0, activator, activator)
+                    end
+                elseif matchedVehicle.driveUi and matchedVehicle.driveUi ~= "" then
+                    local ui = ents.FindByName(matchedVehicle.driveUi)[1]
+                    if IsValid(ui) then
+                        ui:Fire("Activate", "", 0, activator, activator)
+                    end
+                end
+                return true
+            end
+        end
+    end
+
+    if istable(cfg.gameUiStrafeBridges) and cls == "game_ui" then
+        local bspec = cfg.gameUiStrafeBridges[nm]
+        if bspec then
+            if inp == "activate" and IsValid(activator) and activator:IsPlayer() then
+                STRAFE_ACTIVE_UI[activator] = bspec
+            elseif inp == "deactivate" then
+                if IsValid(activator) and activator:IsPlayer() then
+                    STRAFE_ACTIVE_UI[activator] = nil
+                    STRAFE_LAST_LEFT[activator] = nil
+                    STRAFE_LAST_RIGHT[activator] = nil
+                else
+                    table.Empty(STRAFE_ACTIVE_UI)
+                    table.Empty(STRAFE_LAST_LEFT)
+                    table.Empty(STRAFE_LAST_RIGHT)
+                end
+            end
+        end
+    end
 
     -- 1a. Block player_weaponstrip.Strip when tied to bridged artifacts
     if cls == "player_weaponstrip" and inp == "strip" then
@@ -407,6 +646,147 @@ end)
 hook.Add("Think", "AIHammerRuntime_WeaponAura", function()
     local cfg = getActiveConfig()
     if not cfg then return end
+
+    -- 1g. Q43 + Q40 data-driven game_ui vehicle entry/exit, turret mutex, thruster block, and strafe tracking
+    if istable(cfg.gameUiVehicles) then
+        if inp == "activate" then
+            for _, vspec in pairs(cfg.gameUiVehicles) do
+                if istable(vspec.blockThrusters) then
+                    for _, thName in ipairs(vspec.blockThrusters) do
+                        if string.lower(thName) == nm then
+                            return true
+                        end
+                    end
+                end
+            end
+        elseif inp == "use" and IsValid(activator) and activator:IsPlayer() and activator:Alive() then
+            local matchedVehicle = nil
+            local matchedKind = nil
+            local matchedTurret = nil
+            for _, vspec in pairs(cfg.gameUiVehicles) do
+                local pbLow = string.lower(vspec.physboxName or "")
+                local dbLow = string.lower(vspec.driveButton or "")
+                if (pbLow ~= "" and nm == pbLow) or (dbLow ~= "" and nm == dbLow) then
+                    matchedVehicle = vspec
+                    matchedKind = "drive"
+                    break
+                end
+                if istable(vspec.turrets) then
+                    for _, tspec in ipairs(vspec.turrets) do
+                        if string.lower(tspec.buttonName or "") == nm then
+                            matchedVehicle = vspec
+                            matchedKind = "turret"
+                            matchedTurret = tspec
+                            break
+                        end
+                    end
+                end
+                if matchedVehicle then break end
+            end
+
+            if matchedVehicle then
+                local now = CurTime()
+                if VEHICLE_LAST_USE[activator] and (now - VEHICLE_LAST_USE[activator]) < 0.35 then
+                    return true
+                end
+                VEHICLE_LAST_USE[activator] = now
+
+                local cur = VEHICLE_STATE[activator]
+                if cur then
+                    -- Pressing Use on own active vehicle/turret exits cleanly; pressing another seat is rejected (mutex)
+                    if (matchedKind == "drive" and cur.kind == "drive" and cur.physboxName == matchedVehicle.physboxName)
+                        or (matchedKind == "turret" and cur.kind == "turret" and cur.buttonName == matchedTurret.buttonName) then
+                        exitGameUiVehicle(activator)
+                    end
+                    return true
+                end
+
+                -- Reject entry if another live driver already occupies the same seat
+                for otherPly, ost in pairs(VEHICLE_STATE) do
+                    if IsValid(otherPly) and otherPly:Alive() then
+                        if (matchedKind == "drive" and ost.kind == "drive" and ost.physboxName == matchedVehicle.physboxName)
+                            or (matchedKind == "turret" and ost.kind == "turret" and ost.buttonName == matchedTurret.buttonName) then
+                            return true
+                        end
+                    end
+                end
+
+                local savedWep = activator:GetActiveWeapon()
+                timer.Simple(0, function()
+                    if IsValid(activator) and VEHICLE_STATE[activator] then
+                        activator:SetActiveWeapon(NULL)
+                    end
+                end)
+
+                if matchedKind == "turret" then
+                    VEHICLE_STATE[activator] = {
+                        kind = "turret",
+                        physboxName = matchedVehicle.physboxName,
+                        buttonName = matchedTurret.buttonName,
+                        uiName = matchedTurret.uiName,
+                        enteredAt = now,
+                        savedWeapon = savedWep,
+                    }
+                    -- Allow native func_button OnPressed to activate turret game_ui & lock button
+                    return
+                end
+
+                local physbox = ents.FindByName(matchedVehicle.physboxName)[1]
+                if not IsValid(physbox) then return true end
+                local driveBtn = (matchedVehicle.driveButton ~= "" and ents.FindByName(matchedVehicle.driveButton)[1]) or nil
+                activator:SetParent(physbox)
+                local anchorOffset = nil
+                if IsValid(driveBtn) then
+                    anchorOffset = physbox:WorldToLocal(driveBtn:WorldSpaceCenter())
+                    activator:SetLocalPos(anchorOffset)
+                else
+                    anchorOffset = activator:GetLocalPos()
+                end
+                VEHICLE_STATE[activator] = {
+                    kind = "drive",
+                    physboxName = matchedVehicle.physboxName,
+                    buttonName = matchedVehicle.driveButton,
+                    uiName = matchedVehicle.driveUi,
+                    flightLift = matchedVehicle.flightLift == true,
+                    anchorDriver = matchedVehicle.anchorDriver == true,
+                    anchorOffset = anchorOffset,
+                    enteredAt = now,
+                    savedWeapon = savedWep,
+                }
+                if matchedVehicle.driveRelay and matchedVehicle.driveRelay ~= "" then
+                    local relay = ents.FindByName(matchedVehicle.driveRelay)[1]
+                    if IsValid(relay) then
+                        relay:Fire("Trigger", "", 0, activator, activator)
+                    end
+                elseif matchedVehicle.driveUi and matchedVehicle.driveUi ~= "" then
+                    local ui = ents.FindByName(matchedVehicle.driveUi)[1]
+                    if IsValid(ui) then
+                        ui:Fire("Activate", "", 0, activator, activator)
+                    end
+                end
+                return true
+            end
+        end
+    end
+
+    if istable(cfg.gameUiStrafeBridges) and cls == "game_ui" then
+        local bspec = cfg.gameUiStrafeBridges[nm]
+        if bspec then
+            if inp == "activate" and IsValid(activator) and activator:IsPlayer() then
+                STRAFE_ACTIVE_UI[activator] = bspec
+            elseif inp == "deactivate" then
+                if IsValid(activator) and activator:IsPlayer() then
+                    STRAFE_ACTIVE_UI[activator] = nil
+                    STRAFE_LAST_LEFT[activator] = nil
+                    STRAFE_LAST_RIGHT[activator] = nil
+                else
+                    table.Empty(STRAFE_ACTIVE_UI)
+                    table.Empty(STRAFE_LAST_LEFT)
+                    table.Empty(STRAFE_LAST_RIGHT)
+                end
+            end
+        end
+    end
     local now = CurTime()
     if now - LAST_AURA_TICK < 0.25 then return end
     LAST_AURA_TICK = now
@@ -593,6 +973,103 @@ hook.Add("Think", "AIHammerRuntime_ProximityMonitorTick", function()
     end
 end)
 
+-- 9. Universal game_ui vehicle control, clean IN_USE exit, weapon lock, ground anchor, flight lift, and Q40 strafe bridge
+hook.Add("PlayerSwitchWeapon", "AIHammerRuntime_VehicleWeaponLock", function(ply)
+    if VEHICLE_STATE[ply] then return true end
+end)
+
+hook.Add("SetupMove", "AIHammerRuntime_VehicleExitAndStrafe", function(ply)
+    if not IsValid(ply) or not ply:IsPlayer() or not ply:Alive() then return end
+
+    local vst = VEHICLE_STATE[ply]
+    if vst then
+        local nowUse = ply:KeyDown(IN_USE)
+        local wasUse = VEHICLE_LAST_USE_KEY[ply] or false
+        VEHICLE_LAST_USE_KEY[ply] = nowUse
+        if nowUse and not wasUse and (CurTime() - (vst.enteredAt or 0)) >= 0.35 then
+            exitGameUiVehicle(ply)
+            return
+        end
+    else
+        VEHICLE_LAST_USE_KEY[ply] = nil
+    end
+
+    local bspec = STRAFE_ACTIVE_UI[ply]
+    if bspec then
+        local lNow = ply:KeyDown(IN_MOVELEFT)
+        local rNow = ply:KeyDown(IN_MOVERIGHT)
+        if lNow ~= (STRAFE_LAST_LEFT[ply] or false) then
+            for _, a in ipairs(bspec.leftActions or {}) do
+                local cmd = lNow and a.input or (string.lower(a.input) == "enable" and "Disable" or nil)
+                if cmd then
+                    for _, e in ipairs(ents.FindByName(a.target)) do
+                        if IsValid(e) then e:Fire(cmd, a.param or "", 0, ply, ply) end
+                    end
+                end
+            end
+            STRAFE_LAST_LEFT[ply] = lNow
+        end
+        if rNow ~= (STRAFE_LAST_RIGHT[ply] or false) then
+            for _, a in ipairs(bspec.rightActions or {}) do
+                local cmd = rNow and a.input or (string.lower(a.input) == "enable" and "Disable" or nil)
+                if cmd then
+                    for _, e in ipairs(ents.FindByName(a.target)) do
+                        if IsValid(e) then e:Fire(cmd, a.param or "", 0, ply, ply) end
+                    end
+                end
+            end
+            STRAFE_LAST_RIGHT[ply] = rNow
+        end
+    end
+end)
+
+hook.Add("Think", "AIHammerRuntime_VehiclePhysicsTick", function()
+    for ply, st in pairs(VEHICLE_STATE) do
+        if not IsValid(ply) or not ply:Alive() then
+            if IsValid(ply) then
+                exitGameUiVehicle(ply, { skipWeaponRestore = true, skipTeleport = true })
+            else
+                VEHICLE_STATE[ply] = nil
+            end
+            continue
+        end
+        if st.kind ~= "drive" then continue end
+        local physbox = ents.FindByName(st.physboxName)[1]
+        if not IsValid(physbox) then
+            exitGameUiVehicle(ply, { skipTeleport = true })
+            continue
+        end
+
+        if st.anchorDriver and st.anchorOffset then
+            ply:SetLocalPos(st.anchorOffset)
+        end
+
+        if st.flightLift then
+            local phys = physbox:GetPhysicsObject()
+            if IsValid(phys) then
+                phys:Wake()
+                local dt = math.Clamp(FrameTime(), 0.005, 0.05)
+                local mass = math.max(phys:GetMass(), 100)
+                local ang = physbox:GetAngles()
+                local up, fwd, right = ang:Up(), ang:Forward(), ang:Right()
+                local vel = phys:GetVelocity()
+                -- ApplyForceCenter takes impulse (mass * accel * dt); counteract 600 u/s^2 gravity cleanly
+                if (ply:KeyDown(IN_ATTACK2) or ply:KeyDown(IN_JUMP)) and vel.z < 260 then
+                    phys:ApplyForceCenter(up * mass * 600 * dt * 1.45)
+                end
+                local fwdF, sideF = 0, 0
+                if ply:KeyDown(IN_FORWARD) then fwdF = mass * 420 * dt end
+                if ply:KeyDown(IN_BACK) then fwdF = -mass * 260 * dt end
+                if ply:KeyDown(IN_MOVELEFT) then sideF = -mass * 240 * dt end
+                if ply:KeyDown(IN_MOVERIGHT) then sideF = mass * 240 * dt end
+                if (fwdF ~= 0 or sideF ~= 0) and vel:Length2D() < 380 then
+                    phys:ApplyForceCenter(fwd * fwdF + right * sideF)
+                end
+            end
+        end
+    end
+end)
+
 -- 6. Idempotent cleanup on spawn, death, and round reset
 hook.Add("InitPostEntity", "AIHammerRuntime_LockWeaponsInit", function()
     applyConstrainedWeaponPlacements()
@@ -603,12 +1080,19 @@ hook.Add("InitPostEntity", "AIHammerRuntime_LockWeaponsInit", function()
 end)
 hook.Add("PlayerSpawn", "AIHammerRuntime_ResetSpawn", clearPlayerState)
 hook.Add("PlayerDeath", "AIHammerRuntime_ResetDeath", clearPlayerState)
+hook.Add("PlayerDisconnected", "AIHammerRuntime_ResetDisconnect", clearPlayerState)
 hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
     for _, ply in ipairs(player.GetAll()) do
         clearPlayerState(ply)
     end
     table.Empty(SPEEDMOD_PLAYERS)
     table.Empty(LAST_ATTACK2)
+    table.Empty(VEHICLE_STATE)
+    table.Empty(VEHICLE_LAST_USE)
+    table.Empty(VEHICLE_LAST_USE_KEY)
+    table.Empty(STRAFE_ACTIVE_UI)
+    table.Empty(STRAFE_LAST_LEFT)
+    table.Empty(STRAFE_LAST_RIGHT)
     applyConstrainedWeaponPlacements()
     timer.Simple(0.2, function()
         rebuildPhysParentedHurts()

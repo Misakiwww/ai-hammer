@@ -874,7 +874,86 @@ function estimateBrushEntityCentroid(entBlock) {
   };
 }
 
+function buildControlProfile(members) {
+  const gameUis = members.filter((m) => m.classname === "game_ui");
+  const physboxes = members.filter((m) => m.classname === "func_physbox" || m.classname === "func_physbox_multiplayer");
+  const thrusters = members.filter((m) => m.classname === "phys_thruster");
+  const driveables = members.filter((m) => m.classname === "prop_vehicle_driveable");
+  const spawners = members.filter((m) => m.classname === "env_entity_maker" || m.classname === "point_template");
+  const weapons = members.filter((m) => m.classname.startsWith("weapon_"));
+  const buttons = members.filter((m) => m.classname === "func_button" || m.classname === "func_rot_button");
+  const physboxNames = new Set(physboxes.map((p) => p.targetnameLower).filter(Boolean));
+
+  const hasWrappedButton = buttons.some((b) => b.parentname && physboxNames.has(b.parentname.toLowerCase()));
+  const hasSetParentPlayer = members.some((m) =>
+    (m.connections || []).some((c) => c.targetLower === "!activator" && /^setparent$/i.test(c.input || ""))
+  );
+  const hasAttack2Axis = gameUis.some((g) =>
+    (g.connections || []).some((c) => /^attack2axis$/i.test(c.output || ""))
+  );
+  const hasStrafeOutputs = gameUis.some((g) =>
+    (g.connections || []).some((c) => /^pressedmove(left|right)$/i.test(c.output || ""))
+  );
+  const hasMovetypeFreeze = gameUis.some((g) =>
+    (g.connections || []).some((c) =>
+      c.targetLower === "!activator" &&
+      /^addoutput$/i.test(c.input || "") &&
+      /^movetype\s+0\b/i.test(String(c.param || "").trim())
+    )
+  );
+
+  let vehicleSubtype = null;
+  if (driveables.length > 0 || (gameUis.length > 0 && (physboxes.length > 0 || thrusters.length > 0))) {
+    if (hasWrappedButton) vehicleSubtype = "VEHICLE_SEATED_PHYSBOX";
+    else if (hasSetParentPlayer || driveables.length > 0) vehicleSubtype = "VEHICLE_SEATED_SLOT";
+    else vehicleSubtype = "VEHICLE_REMOTE_CONTROL";
+  }
+
+  return {
+    vehicleSubtype,
+    gameUis: gameUis.map((g) => g.targetname || g.id),
+    physboxes: physboxes.map((p) => p.targetname || p.id),
+    thrusters: thrusters.map((t) => t.targetname || t.id),
+    spawners: spawners.map((s) => s.targetname || s.id),
+    weapons: weapons.map((w) => w.targetname || w.classname),
+    entryButtons: buttons.map((b) => b.targetname).filter(Boolean),
+    hasWrappedButton,
+    hasAttack2Axis,
+    hasStrafeOutputs,
+    hasMovetypeFreeze,
+  };
+}
+
 function classifyComponentArchetype(members) {
+  const hasGameUi = members.some((m) => m.classname === "game_ui");
+  const hasVehicleBody = members.some((m) =>
+    m.classname === "func_physbox" ||
+    m.classname === "func_physbox_multiplayer" ||
+    m.classname === "phys_thruster" ||
+    m.classname === "prop_vehicle_driveable"
+  );
+  const hasWeapon = members.some((m) => m.classname.startsWith("weapon_"));
+  const hasTurretMotorOrSpawner = members.some((m) =>
+    m.classname === "func_rotating" || m.classname === "env_entity_maker"
+  );
+  if (members.some((m) => m.classname === "prop_vehicle_driveable") || (hasGameUi && hasVehicleBody)) {
+    return "DRIVEABLE_VEHICLE";
+  }
+  if (hasGameUi && hasWeapon) {
+    return "KEY_ACTIVATED_SKILL";
+  }
+  if (hasGameUi && hasTurretMotorOrSpawner) {
+    return "GAME_UI_TURRET";
+  }
+
+  const movelinears = members.filter((m) => m.classname === "func_movelinear" && m.targetnameLower);
+  const movelinearNames = new Set(movelinears.map((m) => m.targetnameLower));
+  const hasTrackTrain = members.some((m) => m.classname === "func_tracktrain");
+  const hasRideableMovelinear = movelinearNames.size > 0 && (
+    members.some((m) => (m.classname === "func_button" || m.classname === "func_rot_button") && m.parentname && movelinearNames.has(m.parentname.toLowerCase())) ||
+    members.filter((m) => m.classname.startsWith("prop_dynamic") && m.parentname && movelinearNames.has(m.parentname.toLowerCase())).length >= 3
+  );
+
   const hasMotor = members.some((m) =>
     m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_movelinear"
   );
@@ -904,6 +983,7 @@ function classifyComponentArchetype(members) {
   };
   const hasBhopTrigger = members.some(isTimedBhopTrigger);
   if (hasBhopTrigger && hasTeleport) return "BHOP_TIMED_FILTER";
+  if (hasTrackTrain || hasRideableMovelinear) return "RIDEABLE_PLATFORM";
   if (hasMotor && hasHurt) return "SPINNING_HAZARD";
   if (hasHurt) return "HAZARD_ARENA";
   if (hasRoulette) return "ROULETTE_OR_SPINNER";
@@ -1073,6 +1153,7 @@ export function discoverMinigameComponents(vmfInput) {
     if (!isStandaloneRelevant) continue;
 
     const archetype = classifyComponentArchetype(members);
+    const controlProfile = buildControlProfile(members);
     const origins = members.map((m) => m.origin).filter(Boolean);
     const centroid = origins.length
       ? {
@@ -1137,6 +1218,7 @@ export function discoverMinigameComponents(vmfInput) {
 
     components.push({
       archetype,
+      controlProfile,
       label,
       centroid,
       counts: {
@@ -1632,11 +1714,16 @@ export function buildMapMechanismDossier(vmfInput, { mapName = "map", orphanMerg
     if (classes.includes("func_brush")) features.push("func_brush");
     if (classes.some((cl) => cl.startsWith("weapon_") || cl === "game_ui")) features.push("weapon_or_ui");
     if (c.archetype === "BHOP_TIMED_FILTER" || (c.bhopBlocks?.length || 0) > 0) features.push("bhop_timed_filter");
+    if (c.controlProfile?.vehicleSubtype) features.push(c.controlProfile.vehicleSubtype.toLowerCase());
+    if (c.controlProfile?.hasAttack2Axis) features.push("game_ui_attack2axis");
+    if (c.controlProfile?.hasStrafeOutputs) features.push("game_ui_strafe_outputs");
+    if (c.controlProfile?.hasMovetypeFreeze) features.push("movetype_0_freeze");
     if (filters.length > 0) features.push(`filters:${filters.slice(0, 3).join(",")}`);
 
     summaryItems.push({
       componentId,
       archetype: c.archetype,
+      vehicleSubtype: c.controlProfile?.vehicleSubtype || null,
       label: c.label,
       centroid: c.centroid,
       counts: c.counts,
@@ -1648,6 +1735,8 @@ export function buildMapMechanismDossier(vmfInput, { mapName = "map", orphanMerg
     detailsById[componentId] = {
       componentId,
       archetype: c.archetype,
+      vehicleSubtype: c.controlProfile?.vehicleSubtype || null,
+      controlProfile: c.controlProfile || null,
       label: c.label,
       centroid: c.centroid,
       counts: c.counts,
@@ -1708,9 +1797,12 @@ const VALID_E2E_STEP_ACTIONS = new Set([
   "cleanup_map",
   "spawn",
   "kill",
+  "damage",
   "set_pos",
   "ent_use",
+  "player_use_trace",
   "pickup_weapon",
+  "bot_input",
   "input_key",
   "input_hold",
   "set_team",
@@ -1726,6 +1818,7 @@ const VALID_E2E_STEP_ACTIONS = new Set([
   "assert_player_teleported",
   "assert_player_damaged",
   "assert_player_moved",
+  "assert_player_can_move",
   "assert_bots_outcome",
   "capture",
 ]);
@@ -1738,6 +1831,7 @@ const ASSERTION_E2E_STEP_ACTIONS = new Set([
   "assert_player_teleported",
   "assert_player_damaged",
   "assert_player_moved",
+  "assert_player_can_move",
   "assert_bots_outcome",
 ]);
 
@@ -1746,6 +1840,7 @@ const PLAYER_OUTCOME_E2E_ACTIONS = new Set([
   "assert_player_teleported",
   "assert_player_damaged",
   "assert_player_moved",
+  "assert_player_can_move",
   "assert_bots_outcome",
 ]);
 
@@ -1791,9 +1886,26 @@ export function validateE2ePlanCoverage(dossier, plan) {
     }
 
     const savedSnapshots = new Set();
+    const snapshotMeta = new Map();
     let assertionCount = 0;
     let playerOutcomeCount = 0;
     let captureCount = 0;
+    let hasControlInput = false;
+    let hasRealUseStep = false;
+    let hasCanMoveAssert = false;
+    let hasPickupOrUse = false;
+    let hasNonButtonEntityAssert = false;
+    let sawKill = false;
+    let hasPostKillRecovery = false;
+
+    const coveredDetails = ids.map((id) => dossier?.detailsById?.[id]).filter(Boolean);
+    const coveredButtonNames = new Set();
+    for (const det of coveredDetails) {
+      for (const b of det.buttons || []) {
+        if (b.targetname) coveredButtonNames.add(String(b.targetname).toLowerCase());
+      }
+    }
+
     for (let i = 0; i < (sc.steps || []).length; i++) {
       const st = sc.steps[i];
       const stepTag = `${scId}#${i + 1}`;
@@ -1804,10 +1916,38 @@ export function validateE2ePlanCoverage(dossier, plan) {
       if (ASSERTION_E2E_STEP_ACTIONS.has(st.action)) assertionCount++;
       if (PLAYER_OUTCOME_E2E_ACTIONS.has(st.action)) playerOutcomeCount++;
       if (st.action === "capture") captureCount++;
+      if (st.action === "bot_input" || st.action === "input_hold") {
+        hasControlInput = true;
+        const keys = Array.isArray(st.keys) ? st.keys : (st.key ? [st.key] : []);
+        if (keys.some((k) => String(k).toUpperCase() === "IN_USE")) hasRealUseStep = true;
+      }
+      if (st.action === "player_use_trace") {
+        hasRealUseStep = true;
+        hasPickupOrUse = true;
+      }
+      if (st.action === "pickup_weapon" || st.action === "ent_use") hasPickupOrUse = true;
+      if (st.action === "assert_player_can_move") {
+        hasCanMoveAssert = true;
+        if (sawKill) hasPostKillRecovery = true;
+      }
+      if (st.action === "assert_player_state" && sawKill) hasPostKillRecovery = true;
+      if (st.action === "kill") sawKill = true;
+
       if (st.fromSnapshot && !savedSnapshots.has(st.fromSnapshot)) {
         stepErrors.push(`${stepTag} (${st.action}): missing prior snapshot '${st.fromSnapshot}'`);
       }
-      if (st.saveAs) savedSnapshots.add(st.saveAs);
+      if (st.saveAs) {
+        savedSnapshots.add(st.saveAs);
+        snapshotMeta.set(st.saveAs, { name: st.name ? String(st.name).toLowerCase() : "", class: st.class ? String(st.class).toLowerCase() : "" });
+      }
+      if (st.action === "assert_ent_count_delta") {
+        hasNonButtonEntityAssert = true;
+      } else if ((st.action === "assert_ent_changed" || st.action === "assert_any_ent_changed") && st.fromSnapshot) {
+        const meta = snapshotMeta.get(st.fromSnapshot);
+        if (meta && (!meta.name || !coveredButtonNames.has(meta.name)) && meta.class !== "func_button" && meta.class !== "func_rot_button") {
+          hasNonButtonEntityAssert = true;
+        }
+      }
 
       if (knownTargetnames && st.name && (st.action === "ent_use" || st.action === "pickup_weapon" || st.action === "snapshot_ent" || st.action === "snapshot_ents")) {
         if (!knownTargetnames.has(String(st.name).toLowerCase())) {
@@ -1833,6 +1973,9 @@ export function validateE2ePlanCoverage(dossier, plan) {
 
     const mode = String(sc?.verificationMode || "ASSERTED").toUpperCase();
     const coversLethalComponent = ids.some((id) => (summaryById.get(id)?.counts?.hurts || 0) > 0);
+    const coveredArchetypes = new Set(ids.map((id) => summaryById.get(id)?.archetype).filter(Boolean));
+    const coveredSubtypes = new Set(ids.map((id) => summaryById.get(id)?.vehicleSubtype).filter(Boolean));
+
     if (mode === "NEEDS_VISUAL_CHECK") {
       if (captureCount === 0 && !String(sc?.visualCheckReason || "").trim()) {
         stepErrors.push(`${scId}: NEEDS_VISUAL_CHECK scenario must include a 'capture' step or non-empty 'visualCheckReason'`);
@@ -1841,6 +1984,43 @@ export function validateE2ePlanCoverage(dossier, plan) {
       stepErrors.push(`${scId}: scenario has 0 assertion steps (existence/use-only scenario is rejected as false-PASS; add assert_* steps or mark verificationMode='NEEDS_VISUAL_CHECK')`);
     } else if (coversLethalComponent && playerOutcomeCount === 0) {
       stepErrors.push(`${scId}: MECHANISM_ONLY_NO_PLAYER_OUTCOME (covers lethal trigger_hurt component but has 0 player outcome assertions; place bots in hazard and assert assert_player_damaged / assert_player_state / assert_bots_outcome)`);
+    } else {
+      // Interactive control archetype anti-false-PASS structural gates
+      if (coveredArchetypes.has("DRIVEABLE_VEHICLE")) {
+        if (!hasControlInput) {
+          stepErrors.push(`${scId}: VEHICLE_NO_CONTROL_INPUT (covers DRIVEABLE_VEHICLE but has 0 bot_input/input_hold steps; must test real driving input)`);
+        }
+        if (coveredSubtypes.has("VEHICLE_SEATED_PHYSBOX") && !hasRealUseStep) {
+          stepErrors.push(`${scId}: VEHICLE_Q43_NO_REAL_USE_TRACE (covers VEHICLE_SEATED_PHYSBOX; must test real sightline entry/exit via player_use_trace or IN_USE, not name-only ent_use bypass)`);
+        }
+        if (!hasNonButtonEntityAssert) {
+          stepErrors.push(`${scId}: VEHICLE_BUTTON_ONLY_ASSERT (covers DRIVEABLE_VEHICLE but only asserts entry func_button; must assert real vehicle body movement/rotation or projectile spawn)`);
+        }
+        if (!hasCanMoveAssert) {
+          stepErrors.push(`${scId}: VEHICLE_NO_EXIT_MOBILITY_ASSERT (covers DRIVEABLE_VEHICLE; must test real exit + assert_player_can_move instead of bypassing exit with spawn)`);
+        }
+        if ((coveredSubtypes.has("VEHICLE_SEATED_PHYSBOX") || coveredSubtypes.has("VEHICLE_SEATED_SLOT")) && !hasPostKillRecovery) {
+          stepErrors.push(`${scId}: VEHICLE_NO_DEATH_RECOVERY (covers seated DRIVEABLE_VEHICLE; must test kill in seat + post-respawn mobility/unlock recovery)`);
+        }
+      }
+      if (coveredArchetypes.has("GAME_UI_TURRET")) {
+        if (!hasControlInput) {
+          stepErrors.push(`${scId}: TURRET_NO_CONTROL_INPUT (covers GAME_UI_TURRET; must include bot_input or input_hold)`);
+        }
+        if (!hasNonButtonEntityAssert) {
+          stepErrors.push(`${scId}: TURRET_BUTTON_ONLY_ASSERT (covers GAME_UI_TURRET; must assert turret rotation or projectile spawn)`);
+        }
+      }
+      if (coveredArchetypes.has("KEY_ACTIVATED_SKILL")) {
+        if (!hasPickupOrUse || !hasControlInput) {
+          stepErrors.push(`${scId}: SKILL_NO_INPUT_CHAIN (covers KEY_ACTIVATED_SKILL; must include pickup_weapon/ent_use + bot_input/input_hold)`);
+        }
+      }
+      if (coveredArchetypes.has("RIDEABLE_PLATFORM")) {
+        if (playerOutcomeCount === 0) {
+          stepErrors.push(`${scId}: PLATFORM_NO_RIDER_ASSERT (covers RIDEABLE_PLATFORM; must verify player state/movement while riding)`);
+        }
+      }
     }
   }
 

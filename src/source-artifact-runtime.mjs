@@ -470,7 +470,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     "weapon_incgrenade",
     "weapon_decoy",
   ]);
-  const grenadeEquips = {};
+    const grenadeEquips = {};
   for (const entBlock of parsed.entities) {
     const pm = getPairMap(entBlock);
     const cls = (pm.get("classname")?.value ?? "").trim().toLowerCase();
@@ -489,6 +489,129 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     }
   }
 
+  // Q43 + Q40: Map-agnostic data-driven game_ui physbox vehicles (buttons parented under func_physbox)
+  const gameUiVehicles = {};
+  const thrusterNames = new Set(
+    entities.filter((e) => e.classname === "phys_thruster" && e.targetnameLower).map((e) => e.targetnameLower),
+  );
+  const findTriggeredGameUi = (startEnt) => {
+    let relayName = null;
+    const activatedUis = [];
+    const activatedThrusters = [];
+    const visited = new Set();
+    const walk = (e, depth) => {
+      if (!e || depth > 2 || visited.has(e.id)) return;
+      visited.add(e.id);
+      for (const c of e.connections || []) {
+        const targets = byName.get(c.targetLower) ?? [];
+        for (const t of targets) {
+          if (t.classname === "game_ui" && c.inputLower === "activate") {
+            activatedUis.push(t);
+          } else if (t.classname === "phys_thruster" && (c.inputLower === "activate" || c.inputLower === "scale")) {
+            activatedThrusters.push(t);
+          } else if (t.classname === "logic_relay" && c.inputLower === "trigger") {
+            if (depth === 0 && !relayName) relayName = t.targetname;
+            walk(t, depth + 1);
+          } else if (t.classname === "logic_compare" || t.classname === "logic_case") {
+            walk(t, depth + 1);
+          }
+        }
+      }
+    };
+    walk(startEnt, 0);
+    return { relayName, ui: activatedUis[0] ?? null, activatedThrusters };
+  };
+
+  for (const phys of entities) {
+    if ((phys.classname !== "func_physbox" && phys.classname !== "func_physbox_multiplayer") || !phys.targetname) {
+      continue;
+    }
+    const childBtns = (childrenByParent.get(phys.targetnameLower) ?? []).filter(
+      (e) => (e.classname === "func_button" || e.classname === "func_rot_button") && e.targetname,
+    );
+    if (childBtns.length === 0) continue;
+
+    let driveSpec = null;
+    const turrets = [];
+    for (const btn of childBtns) {
+      const res = findTriggeredGameUi(btn);
+      if (!res.ui || !res.ui.targetname) continue;
+      const ui = res.ui;
+      const hasSetParent = (btn.connections || []).some(
+        (c) => c.targetLower === "!activator" && c.inputLower === "setparent",
+      );
+      const uiDrivesThruster = (ui.connections || []).some((c) => {
+        if (thrusterNames.has(c.targetLower)) return true;
+        const targets = byName.get(c.targetLower) ?? [];
+        return targets.some((t) =>
+          (t.connections || []).some((tc) => thrusterNames.has(tc.targetLower)),
+        );
+      });
+      const hasAttack2Axis = (ui.connections || []).some((c) => c.outputLower === "attack2axis");
+
+      if (!driveSpec && (hasSetParent || uiDrivesThruster)) {
+        const blockThrusters = new Set();
+        if (hasAttack2Axis) {
+          for (const th of res.activatedThrusters) {
+            if (/up|boost|lift/i.test(th.targetname)) blockThrusters.add(th.targetname);
+          }
+          for (const c of ui.connections || []) {
+            if (c.outputLower !== "attack2axis") continue;
+            for (const cmp of byName.get(c.targetLower) ?? []) {
+              for (const cc of cmp.connections || []) {
+                if (thrusterNames.has(cc.targetLower)) {
+                  const thEnt = (byName.get(cc.targetLower) ?? [])[0];
+                  if (thEnt?.targetname) blockThrusters.add(thEnt.targetname);
+                }
+              }
+            }
+          }
+        }
+        driveSpec = {
+          physboxName: phys.targetname,
+          driveButton: btn.targetname,
+          driveRelay: res.relayName || "",
+          driveUi: ui.targetname,
+          flightLift: hasAttack2Axis,
+          anchorDriver: !hasAttack2Axis,
+          blockThrusters: [...blockThrusters].sort(),
+          turrets: [],
+        };
+      } else {
+        turrets.push({
+          buttonName: btn.targetname,
+          uiName: ui.targetname,
+        });
+      }
+    }
+    if (driveSpec) {
+      driveSpec.turrets = turrets;
+      gameUiVehicles[phys.targetnameLower] = driveSpec;
+    }
+  }
+
+  // Q40: Map-agnostic game_ui PressedMoveLeft/PressedMoveRight strafe bridge discovery
+  const gameUiStrafeBridges = {};
+  for (const ui of entities) {
+    if (ui.classname !== "game_ui" || !ui.targetname) continue;
+    const leftActions = [];
+    const rightActions = [];
+    for (const c of ui.connections || []) {
+      if (c.outputLower === "pressedmoveleft") {
+        leftActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
+      } else if (c.outputLower === "pressedmoveright") {
+        rightActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
+      }
+    }
+    if (leftActions.length > 0 || rightActions.length > 0) {
+      gameUiStrafeBridges[ui.targetnameLower] = {
+        uiName: ui.targetname,
+        leftActions,
+        rightActions,
+      };
+    }
+  }
+
   return {
     schema: ARTIFACT_RUNTIME_SCHEMA,
     summary: {
@@ -503,6 +626,8 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       weaponAuraCount: Object.keys(weaponAuras).length,
       triggerHurtCount: Object.keys(triggerHurts).length,
       grenadeEquipCount: Object.keys(grenadeEquips).length,
+      gameUiVehicleCount: Object.keys(gameUiVehicles).length,
+      gameUiStrafeBridgeCount: Object.keys(gameUiStrafeBridges).length,
     },
     sinkAnchors,
     implicitTagEdges,
@@ -514,6 +639,8 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       gameUiAttack2,
       weaponAuras,
       grenadeEquips,
+      gameUiVehicles,
+      gameUiStrafeBridges,
       vscripts: autoVscriptFuncs,
     },
   };
