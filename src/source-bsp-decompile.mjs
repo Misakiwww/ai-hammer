@@ -385,6 +385,7 @@ export function readBspStaticProps(buffer,lumps){
   return {version:sprp.version,models,props:[],warnings};
  }
  const props=[];
+ const hasUniformScale=(sprp.version===11&&stride===80&&remaining===propCount*80);
  for(let i=0;i<propCount;i++){
   const o=pos+i*stride;
   const origin=[data.readFloatLE(o),data.readFloatLE(o+4),data.readFloatLE(o+8)];
@@ -396,9 +397,11 @@ export function readBspStaticProps(buffer,lumps){
   const fadeMinDist=data.readFloatLE(o+36);
   const fadeMaxDist=data.readFloatLE(o+40);
   const fadeScale=stride>=60?data.readFloatLE(o+56):1;
+  const rawScale=hasUniformScale?data.readFloatLE(o+76):1;
+  const uniformScale=(Number.isFinite(rawScale)&&rawScale>0.01&&rawScale<100)?rawScale:1;
   const model=models[propType]??null;
   if(!model||!origin.every(Number.isFinite)||!angles.every(Number.isFinite))continue;
-  props.push({model,origin,angles,skin,solid,flags,fadeMinDist,fadeMaxDist,fadeScale});
+  props.push({model,origin,angles,skin,solid,flags,fadeMinDist,fadeMaxDist,fadeScale,uniformScale});
  }
  return {version:sprp.version,models,props,warnings};
 }
@@ -1121,6 +1124,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   if(Number.isFinite(prop.fadeMinDist))out.push(`\t"fademindist" "${round(prop.fadeMinDist)}"`);
   if(Number.isFinite(prop.fadeMaxDist))out.push(`\t"fademaxdist" "${round(prop.fadeMaxDist)}"`);
   if(Number.isFinite(prop.fadeScale))out.push(`\t"fadescale" "${round(prop.fadeScale)}"`);
+  if(Number.isFinite(prop.uniformScale)&&Math.abs(prop.uniformScale-1)>1e-3)out.push(`\t"uniformscale" "${round(prop.uniformScale)}"`);
   if((prop.flags&0x10)!==0)out.push('\t"disableshadows" "1"');
   out.push("}");
   out.push("");

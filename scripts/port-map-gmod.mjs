@@ -16,12 +16,15 @@
  * Usage:
  *   node scripts/port-map-gmod.mjs --map-dir <dir> --map <name> [--prep-only] [--onlyents] [--sync-gmod] [--no-compress]
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { decompileBspToVmf } from "../src/source-bsp-decompile.mjs";
 import {
   auditAndRecoverMissingMapMaterials,
+  auditAndRepairAudioDirectory,
   buildCachedVpkResolver,
   demoteDecorativeWorldSolidsToFuncDetail,
   downgradeAdvancedCsgoVmt,
@@ -50,28 +53,36 @@ function parseArgs(argv) {
     compress: true,
     syncGmod: false,
     fromDecompiled: false,
-    strictGate: false,
-    optimizeDetail: false,
-    optimizeFps: false,
+    fromBsp: null,
+    strictGate: true,
+    optimizeDetail: true,
+    optimizeFps: true,
+    tuneLightmap: false,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--map-dir") args.mapDir = argv[++i];
     else if (a === "--map") args.mapName = argv[++i];
     else if (a === "--compile-dir") args.compileDir = argv[++i];
+    else if (a === "--from-bsp") args.fromBsp = argv[++i];
     else if (a === "--prep-only") args.prepOnly = true;
     else if (a === "--onlyents") args.onlyents = true;
     else if (a === "--no-compress") args.compress = false;
     else if (a === "--sync-gmod") args.syncGmod = true;
     else if (a === "--from-decompiled") args.fromDecompiled = true;
     else if (a === "--strict-gate") args.strictGate = true;
+    else if (a === "--no-strict-gate") args.strictGate = false;
     else if (a === "--optimize-detail") args.optimizeDetail = true;
-    else if (a === "--optimize-fps") {
-      args.optimizeFps = true;
-      args.optimizeDetail = true;
-    }
+    else if (a === "--no-optimize-detail") args.optimizeDetail = false;
+    else if (a === "--optimize-fps") args.optimizeFps = true;
+    else if (a === "--no-optimize-fps") args.optimizeFps = false;
+    else if (a === "--tune-lightmap") args.tuneLightmap = true;
   }
   return args;
+}
+
+function sha256Text(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 function collectVtfBuffers(assetsDir) {
@@ -134,7 +145,7 @@ function downgradeAllVmtsInDir(assetsDir, availableResolver = null) {
 function main() {
   const args = parseArgs(process.argv);
   if (!args.mapDir || !args.mapName) {
-    console.error("Usage: node scripts/port-map-gmod.mjs --map-dir <dir> --map <name> [--from-decompiled] [--prep-only] [--onlyents] [--sync-gmod] [--no-compress] [--strict-gate] [--optimize-detail] [--optimize-fps]");
+    console.error("Usage: node scripts/port-map-gmod.mjs --map-dir <dir> --map <name> [--from-bsp <path>] [--from-decompiled] [--prep-only] [--onlyents] [--sync-gmod] [--no-compress] [--no-strict-gate] [--no-optimize-detail] [--no-optimize-fps] [--tune-lightmap]");
     process.exit(2);
   }
 
@@ -143,13 +154,31 @@ function main() {
   const assetsDir = path.join(mapDir, "assets");
   const decompiledVmf = path.join(mapDir, `${mapName}.decompiled.vmf`);
   const targetVmf = path.join(mapDir, `${mapName}.vmf`);
-  const srcVmfPath = args.fromDecompiled && fs.existsSync(decompiledVmf) ? decompiledVmf : targetVmf;
+  fs.mkdirSync(mapDir, { recursive: true });
+
+  const t0 = Date.now();
+  let srcVmfPath = args.fromDecompiled && fs.existsSync(decompiledVmf) ? decompiledVmf : targetVmf;
+  let decompileReport = null;
+  if (args.fromBsp) {
+    const bspAbs = path.resolve(args.fromBsp);
+    if (!fs.existsSync(bspAbs)) {
+      throw new Error(`Source BSP not found: ${bspAbs}`);
+    }
+    fs.mkdirSync(assetsDir, { recursive: true });
+    const dec = decompileBspToVmf(fs.readFileSync(bspAbs), {
+      sourceName: path.basename(bspAbs),
+      includeDisplacements: true,
+      extractPakDir: assetsDir,
+    });
+    fs.writeFileSync(decompiledVmf, dec.vmf);
+    srcVmfPath = decompiledVmf;
+    decompileReport = dec.report || null;
+  }
 
   if (!fs.existsSync(srcVmfPath)) {
     throw new Error(`Source VMF not found: ${srcVmfPath}`);
   }
 
-  const t0 = Date.now();
   let vmfText = fs.readFileSync(srcVmfPath, "utf8");
 
   // Stage 1: Asset prep (CS:GO models v49->v48, semantic HD skybox, missing materials, VMT/VTF 7.5->7.4)
@@ -202,51 +231,85 @@ function main() {
     : null;
   const vtfRes = fs.existsSync(assetsDir)
     ? downgradeVtf75Directory(assetsDir, { dryRun: false })
-    : { scanned: 0, downgraded: [], files: [] };
+    : { scanned: { totalVtf: 0, alreadyCompatible: 0 }, downgraded: [] };
+  const audioRes = fs.existsSync(assetsDir)
+    ? auditAndRepairAudioDirectory(assetsDir, { dryRun: false })
+    : { scanned: 0, issues: [], transcoded: [], failed: [] };
 
   let detailDemoteRes = null;
+  let demotedSolidIds = [];
   if (args.optimizeDetail) {
     const dem = demoteDecorativeWorldSolidsToFuncDetail(finalVmfText, {
       skipNodrawFacing: true,
     });
     if (dem && dem.vmfText && dem.demotedCount > 0) {
       finalVmfText = dem.vmfText;
+      demotedSolidIds = dem.demotedSolidIds || [];
     }
     detailDemoteRes = {
       demotedCount: dem?.demotedCount ?? 0,
-      keptCount: dem?.keptCount ?? 0,
+      remainingWorldSolids: dem?.remainingWorldSolids ?? 0,
     };
   }
   let fpsOptRes = null;
-  if (args.optimizeFps) {
-    const illu = mergeStaticFuncIllusionaries(finalVmfText, { cellSize: 1024 });
-    if (illu?.vmfText) finalVmfText = illu.vmfText;
-    const lm = tuneLightmapScales(finalVmfText);
+  if (args.optimizeFps || args.tuneLightmap) {
+    let illu = null;
+    if (args.optimizeFps) {
+      illu = mergeStaticFuncIllusionaries(finalVmfText, { cellSize: 1024 });
+      if (illu?.vmfText) finalVmfText = illu.vmfText;
+    }
+    let lm = null;
     let lmApplied = false;
-    if (lm?.vmfText) {
-      finalVmfText = lm.vmfText;
-      lmApplied = true;
-    } else if (lm?.bytes) {
-      finalVmfText = Buffer.from(lm.bytes).toString("utf8");
-      lmApplied = true;
+    if (args.tuneLightmap) {
+      lm = tuneLightmapScales(finalVmfText);
+      if (lm?.vmfText) {
+        finalVmfText = lm.vmfText;
+        lmApplied = true;
+      } else if (lm?.bytes) {
+        finalVmfText = Buffer.from(lm.bytes).toString("utf8");
+        lmApplied = true;
+      }
     }
     fpsOptRes = {
       mergedIllusionaryGroups: illu?.mergedGroups ?? 0,
       illusionariesRemoved: illu?.entitiesRemoved ?? 0,
       cutoutVmtsUpgraded: cutoutRes?.upgraded ?? 0,
       lightmapOptimized: lmApplied,
-      lightmapTunedFaces: lm?.tunedFaces ?? lm?.adjustedCount ?? 0,
+      lightmapTunedFaces: lm?.stats?.totalFacesUpdated ?? 0,
     };
   }
   fs.writeFileSync(targetVmf, finalVmfText, "utf8");
+
+  const targetVmfSha256 = sha256Text(finalVmfText);
+  const sidecarPath = path.join(mapDir, `demote_sidecar_${mapName}.json`);
+  if (demotedSolidIds.length > 0) {
+    fs.writeFileSync(sidecarPath, JSON.stringify({
+      schema: "ai-hammer-demote-sidecar-v1",
+      map: mapName,
+      vmfSha256: targetVmfSha256,
+      demotedSolidIds,
+    }, null, 2), "utf8");
+  }
+
+  const vtfScannedTotal = typeof vtfRes.scanned === "number"
+    ? vtfRes.scanned
+    : (vtfRes.scanned?.totalVtf ?? 0);
+  const vtfDowngradedList = vtfRes.files || vtfRes.downgraded || [];
 
   const ledger = {
     map: mapName,
     generatedAt: new Date().toISOString(),
     sourceVmf: srcVmfPath,
-    vtf75Downgraded: vtfRes.files || vtfRes.downgraded || [],
-    vtf75Summary: { scanned: vtfRes.scanned ?? 0, downgraded: (vtfRes.downgraded || vtfRes.files || []).length },
+    decompileReport: decompileReport ? { counts: decompileReport.counts } : null,
+    vtf75Downgraded: vtfDowngradedList,
+    vtf75Summary: { scanned: vtfScannedTotal, downgraded: vtfDowngradedList.length },
     vmtDowngraded: vmtRes,
+    audioAudit: {
+      scanned: audioRes.scanned ?? 0,
+      issuesCount: audioRes.issues?.length ?? 0,
+      transcodedCount: audioRes.transcoded?.length ?? 0,
+      failed: audioRes.failed ?? [],
+    },
     modelPorting: modelPortRes ? {
       totalReferenced: modelPortRes.totalReferenced ?? 0,
       extractedCount: modelPortRes.extractedModels?.length ?? 0,
@@ -317,8 +380,17 @@ function main() {
     downgradeLedger: ledger.downgradeLedger,
   });
 
-  if (args.strictGate && !gate.ok) {
-    console.error(JSON.stringify({ stage: "enforceStrictAssetGate", gate }, null, 2));
+  // Only block strictGate on audio failures that are actually referenced by the VMF
+  const vmfLow = finalVmfText.toLowerCase().replaceAll("\\", "/");
+  const referencedAudioFailures = (audioRes.failed || []).filter((f) => {
+    const rel = String(f.file || "").toLowerCase().replaceAll("\\", "/");
+    const noSoundPrefix = rel.replace(/^sound\//, "");
+    return vmfLow.includes(rel) || (noSoundPrefix && vmfLow.includes(noSoundPrefix));
+  });
+
+  const gatePassed = gate.ok && referencedAudioFailures.length === 0;
+  if (args.strictGate && !gatePassed) {
+    console.error(JSON.stringify({ stage: "enforceStrictAssetGate", gate, referencedAudioFailures }, null, 2));
     process.exit(1);
   }
 
@@ -353,10 +425,14 @@ function main() {
     ledgerPath,
     runtimeConfig: runtimeConfigRes,
     assetGate: {
-      ok: gate.ok,
-      vtf75Count: gate.vtf75Files?.length ?? gate.vtf75?.length ?? 0,
-      missingMaterialsCount: gate.missingMaterials?.length ?? 0,
+      ok: gatePassed,
+      incompatibleVtfsCount: gate.incompatibleVtfs?.length ?? 0,
+      missingSkyFacesCount: gate.missingSkyFaces?.length ?? 0,
+      missingVmtsCount: gate.missingVmts?.length ?? 0,
+      missingVtfsCount: gate.missingVtfs?.length ?? 0,
       missingModelsCount: gate.missingModels?.length ?? 0,
+      v49ModelsCount: gate.v49Models?.length ?? 0,
+      referencedAudioFailuresCount: referencedAudioFailures.length,
     },
     compileReceipt,
   };

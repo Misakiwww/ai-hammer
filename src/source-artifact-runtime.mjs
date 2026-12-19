@@ -2,7 +2,7 @@
  * Four-Path Artifact/Bomb Discovery Engine & Shared-Kernel Pure-Data Config Generator
  * (`source-artifact-runtime.mjs`).
  *
- * Zero per-map hardcoding. Replaces legacy hand-written per-map compat scripts (`jb_map_compat`)
+ * Zero per-map hardcoding. Replaces legacy hand-written per-map compat scripts
  * by deriving a pure data table for the shared `ai_hammer_runtime` kernel directly from VMF/VScript:
  *   1. Sink-First Reverse Anchor Discovery:
  *      `env_explosion`, `game_ui`, `player_speedmod`, `weapon_c4`, high-damage/weapon-parented

@@ -11,6 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssetSource, resolveSourceAsset, vmtTextureReferences } from "../src/source-asset-resolve.mjs";
+import { isVtf75IncompatibleForGmod } from "../src/source-porting-extensions.mjs";
 import { discoverSteamLibraries, resolveCsgoLegacyDir, resolveSteamCommonRoot } from "../src/steam-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,7 +39,7 @@ function buildRuntimeSources() {
     }
   };
 
-  // GMod (prefer F: active Steam library, fallback E:)
+  // GMod (scan discovered Steam libraries in priority order)
   for (const lib of discoverSteamLibraries()) {
     const gmodDir = path.join(lib, "steamapps", "common", "GarrysMod", "garrysmod");
     if (fs.existsSync(gmodDir)) {
@@ -205,9 +206,9 @@ function auditMap(mapName, runtimeSources, csgoSources) {
       for (const [k] of pak.entries) {
         if (!k.endsWith(".vtf")) continue;
         const h = safeResolve([pak], k);
-        if (h.found && h.content && h.content.length >= 12 && h.content.toString("ascii", 0, 3) === "VTF") {
+        if (h.found && h.content && isVtf75IncompatibleForGmod(h.content)) {
           const maj = h.content.readUInt32LE(4), min = h.content.readUInt32LE(8);
-          if (maj > 7 || (maj === 7 && min >= 5)) pakVtfV75.push(`${k} (v${maj}.${min})`);
+          pakVtfV75.push(`${k} (v${maj}.${min})`);
         }
       }
     }

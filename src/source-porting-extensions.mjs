@@ -137,27 +137,33 @@ export function decompressSourceLzma(buffer) {
     "    out = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE).decompress(raw[:5] + b'\\xff'*8 + raw[13:])",
     `sys.stdout.buffer.write(out[:${actualSize}])`,
   ].join("\n");
-  let py = null;
+  let lastRes = null;
+  const maxBuf = Math.max(actualSize + 1024, 32 * 1024 * 1024);
   for (const bin of ["python", "python3"]) {
-    const res = spawnSync(
-      bin,
-      ["-c", pyCode],
-      { input: stdPayload, maxBuffer: Math.max(actualSize + 1024, 32 * 1024 * 1024) }
-    );
+    const res = spawnSync(bin, ["-c", pyCode], { input: stdPayload, maxBuffer: maxBuf, windowsHide: true });
     if (!res.error) {
-      py = res;
-      if (res.status === 0 && res.stdout && res.stdout.length === actualSize) break;
+      lastRes = res;
+      if (res.status === 0 && res.stdout && res.stdout.length === actualSize) {
+        return { ok: true, actualSize, data: res.stdout };
+      }
     }
   }
-  if (!py || py.status !== 0 || !py.stdout || py.stdout.length !== actualSize) {
-    const stderr = py?.stderr ? String(py.stderr).trim().slice(0, 160) : "";
-    return {
-      ok: false,
-      error: `LZMA_DECOMPRESS_FAILED (status=${py?.status ?? "ENOENT"}, got=${py?.stdout?.length ?? 0}, expected=${actualSize}${stderr ? `, stderr=${stderr}` : ""})`,
-      data: null,
-    };
+  // Fallback 2: 7z / xz native LZMA stream decoders (covers Windows hosts without Python)
+  for (const [bin, args] of [["7z", ["x", "-tlzma", "-si", "-so"]], ["xz", ["-dc", "--format=lzma"]]]) {
+    const res = spawnSync(bin, args, { input: stdPayload, maxBuffer: maxBuf, windowsHide: true });
+    if (!res.error) {
+      lastRes = res;
+      if (res.status === 0 && res.stdout && res.stdout.length >= actualSize) {
+        return { ok: true, actualSize, data: res.stdout.subarray(0, actualSize) };
+      }
+    }
   }
-  return { ok: true, actualSize, data: py.stdout };
+  const stderr = lastRes?.stderr ? String(lastRes.stderr).trim().slice(0, 160) : "";
+  return {
+    ok: false,
+    error: `LZMA_DECOMPRESS_FAILED (status=${lastRes?.status ?? "ENOENT"}, got=${lastRes?.stdout?.length ?? 0}, expected=${actualSize}${stderr ? `, stderr=${stderr}` : ""})`,
+    data: null,
+  };
 }
 
 /**
@@ -248,10 +254,11 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
   const soundRoot = join(resolve(assetDir), "sound");
   const issues = [];
   const transcoded = [];
+  const failed = [];
   let scanned = 0;
 
   if (!existsSync(soundRoot)) {
-    return { schema: PORTING_EXTENSIONS_SCHEMA, scanned: 0, issues: [], transcoded: [], dryRun };
+    return { schema: PORTING_EXTENSIONS_SCHEMA, scanned: 0, issues: [], transcoded: [], failed: [], dryRun };
   }
 
   const walk = (dir) => {
@@ -276,9 +283,15 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
             const tmpOut = full + ".gmodtmp.mp3";
             try {
               const r = spawnSync(ffmpegPath, ["-y", "-i", full, "-ac", "1", "-ar", "44100", "-b:a", "128k", tmpOut], { encoding: "utf8" });
-              if (r.status === 0 && existsSync(tmpOut)) {
+              if (!r.error && r.status === 0 && existsSync(tmpOut)) {
                 copyFileSync(tmpOut, full);
                 transcoded.push(rel);
+              } else {
+                failed.push({
+                  file: rel,
+                  type: "mp3",
+                  error: r.error?.message || (r.stderr || "").trim().slice(-200) || `exit_${r.status}`,
+                });
               }
             } finally {
               if (existsSync(tmpOut)) try { unlinkSync(tmpOut); } catch {}
@@ -295,9 +308,15 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
             const tmpOut = full + ".gmodtmp.wav";
             try {
               const r = spawnSync(ffmpegPath, ["-y", "-i", full, "-acodec", "pcm_s16le", "-ar", "44100", tmpOut], { encoding: "utf8" });
-              if (r.status === 0 && existsSync(tmpOut)) {
+              if (!r.error && r.status === 0 && existsSync(tmpOut)) {
                 copyFileSync(tmpOut, full);
                 transcoded.push(rel);
+              } else {
+                failed.push({
+                  file: rel,
+                  type: "wav",
+                  error: r.error?.message || (r.stderr || "").trim().slice(-200) || `exit_${r.status}`,
+                });
               }
             } finally {
               if (existsSync(tmpOut)) try { unlinkSync(tmpOut); } catch {}
@@ -308,7 +327,7 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
     }
   };
   walk(soundRoot);
-  return { schema: PORTING_EXTENSIONS_SCHEMA, scanned, issues, transcoded, dryRun };
+  return { schema: PORTING_EXTENSIONS_SCHEMA, scanned, issues, transcoded, failed, dryRun };
 }
 
 /**
@@ -790,12 +809,10 @@ export function ensureSkyboxAssets({
 }
 
 /**
- * Compute world geometry + entity bounds of a VMF and append a 6-wall sealed
- * `TOOLS/TOOLSSKYBOX` outer enclosure inside `world {}`.
- *
- * Used strictly as an automated leak-recovery primitive when a decompiled BSP
- * fails `vbsp` with `WORLD_LEAK` (e.g., displacement terrain or stripped exterior
- * faces leaving a hairline void opening). Never alters existing solids/entities.
+ * @deprecated Prefer pointfile-guided in-place leak self-healing (`findSolidIdsNearPointfile` +
+ * `promoteFuncDetailSolidsToWorld` / `convertWorldClipSolidsToNodraw`) over wrapping the entire
+ * map in a giant skybox shell (which destroys VIS optimization and bloats lightmaps).
+ * Kept exported strictly for backward compatibility with existing callers/tests.
  */
 export function sealLeakingVmfWithSkyboxShell(vmfText, {
   padding = 128,
@@ -1109,10 +1126,48 @@ function segmentIntersectsAabb(ax, ay, az, bx, by, bz, minX, minY, minZ, maxX, m
   return true;
 }
 
+function scanMatchingBraceEnd(text, openBraceIdx) {
+  let depth = 0;
+  let inQuotes = false;
+  for (let i = openBraceIdx; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '"' && text[i - 1] !== "\\") {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes) {
+      if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
+function scanVmfBlockSpans(text, blockName, startOffset = 0, endOffset = text.length) {
+  const blocks = [];
+  const re = new RegExp(`(?:^|\\r?\\n)([ \\t]*)${blockName}\\r?\\n[ \\t]*\\{`, "g");
+  re.lastIndex = startOffset;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index >= endOffset) break;
+    const leadNl = text[m.index] === "\r" ? 2 : text[m.index] === "\n" ? 1 : 0;
+    const start = m.index + leadNl;
+    const openIdx = text.indexOf("{", start);
+    if (openIdx < 0 || openIdx >= endOffset) break;
+    const end = scanMatchingBraceEnd(text, openIdx);
+    if (end > openIdx && end <= endOffset) {
+      blocks.push({ start, openIdx, end, raw: text.slice(start, end) });
+      re.lastIndex = end;
+    }
+  }
+  return blocks;
+}
+
 /**
  * Given a VMF and a VBSP `.lin` leak pointfile, locate candidate solid IDs whose
  * AABB (expanded by `radius`) intersects any leak polyline segment.
- * Used for pointfile-guided self-healing `func_detail` demotion.
+ * Uses quote-aware brace-depth scanning (immune to nested `dispinfo`/`editor` blocks).
  */
 export function findSolidIdsNearPointfile(vmfText, pointfileText, {
   candidateSolidIds = null,
@@ -1128,10 +1183,9 @@ export function findSolidIdsNearPointfile(vmfText, pointfileText, {
 
   const hits = [];
   const text = String(vmfText || "");
-  const solidRe = /\bsolid\s*\{([\s\S]*?)\n\t\}/g;
-  let sm;
-  while ((sm = solidRe.exec(text)) !== null) {
-    const body = sm[1];
+  const solidBlocks = scanVmfBlockSpans(text, "solid");
+  for (const sb of solidBlocks) {
+    const body = sb.raw;
     const idm = body.match(/"id"\s+"(\d+)"/);
     const sid = idm ? idm[1] : "";
     if (!sid || (candSet && !candSet.has(sid))) continue;
@@ -1159,6 +1213,121 @@ export function findSolidIdsNearPointfile(vmfText, pointfileText, {
     }
   }
   return hits;
+}
+
+/**
+ * In-place promote specific `solid` blocks from `func_detail` entities back into
+ * `world {}` without re-running demotion (preserves downstream VMF optimizations
+ * such as `mergeStaticFuncIllusionaries`).
+ */
+export function promoteFuncDetailSolidsToWorld(vmfText, solidIds = []) {
+  const text = String(vmfText || "");
+  const targetSet = new Set(solidIds.map(String));
+  if (targetSet.size === 0) {
+    return { vmfText: text, promotedIds: [], removedEmptyEntities: 0 };
+  }
+  const worldBlocks = scanVmfBlockSpans(text, "world");
+  if (worldBlocks.length === 0) {
+    return { vmfText: text, promotedIds: [], removedEmptyEntities: 0 };
+  }
+  const worldBlock = worldBlocks[0];
+  const entities = scanVmfBlockSpans(text, "entity");
+  const promotedSolids = [];
+  const promotedIds = [];
+  const edits = [];
+  let removedEmptyEntities = 0;
+
+  for (const ent of entities) {
+    if (!/"classname"\s+"func_detail"/i.test(ent.raw)) continue;
+    const solids = scanVmfBlockSpans(text, "solid", ent.openIdx + 1, ent.end - 1);
+    const matched = [];
+    for (const s of solids) {
+      const idm = s.raw.match(/"id"\s+"(\d+)"/);
+      const sid = idm ? idm[1] : "";
+      if (sid && targetSet.has(sid)) {
+        matched.push({ ...s, sid });
+      }
+    }
+    if (matched.length === 0) continue;
+    for (const m of matched) {
+      promotedIds.push(m.sid);
+      promotedSolids.push(m.raw.trimEnd());
+    }
+    if (matched.length === solids.length) {
+      edits.push({ start: ent.start, end: ent.end, replacement: "" });
+      removedEmptyEntities++;
+    } else {
+      for (const m of matched) {
+        let rmStart = m.start;
+        if (rmStart > 0 && text[rmStart - 1] === "\n") rmStart--;
+        if (rmStart > 0 && text[rmStart - 1] === "\r") rmStart--;
+        edits.push({ start: rmStart, end: m.end, replacement: "" });
+      }
+    }
+  }
+
+  if (promotedIds.length === 0) {
+    return { vmfText: text, promotedIds: [], removedEmptyEntities: 0 };
+  }
+
+  const insertPos = worldBlock.end - 1;
+  edits.push({
+    start: insertPos,
+    end: insertPos,
+    replacement: "\n" + promotedSolids.join("\n") + "\n",
+  });
+  edits.sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.replacement + out.slice(e.end);
+  }
+  return { vmfText: out, promotedIds, removedEmptyEntities };
+}
+
+/**
+ * In-place convert world-owned (non-entity) pure `TOOLS/*CLIP*` solids touching
+ * a VBSP leak pointfile into `TOOLS/TOOLSNODRAW` so they seal the world hull
+ * without affecting brush entities or triggers.
+ */
+export function convertWorldClipSolidsToNodraw(vmfText, solidIds = []) {
+  const text = String(vmfText || "");
+  const targetSet = new Set(solidIds.map(String));
+  if (targetSet.size === 0) {
+    return { vmfText: text, convertedIds: [] };
+  }
+  const worldBlocks = scanVmfBlockSpans(text, "world");
+  if (worldBlocks.length === 0) {
+    return { vmfText: text, convertedIds: [] };
+  }
+  const worldBlock = worldBlocks[0];
+  const worldSolids = scanVmfBlockSpans(text, "solid", worldBlock.openIdx + 1, worldBlock.end - 1);
+  const edits = [];
+  const convertedIds = [];
+
+  for (const s of worldSolids) {
+    const idm = s.raw.match(/"id"\s+"(\d+)"/);
+    const sid = idm ? idm[1] : "";
+    if (!sid || !targetSet.has(sid)) continue;
+    const mats = [...s.raw.matchAll(/"material"\s+"([^"]+)"/gi)].map((m) => m[1].trim().toUpperCase());
+    if (mats.length === 0) continue;
+    const allPureClip = mats.every((mat) => /^TOOLS\/TOOLS(?:PLAYER|NPC|GRENADE)?CLIP$/i.test(mat));
+    if (!allPureClip) continue;
+    const replaced = s.raw.replace(/"material"\s+"TOOLS\/TOOLS(?:PLAYER|NPC|GRENADE)?CLIP"/gi, '"material" "TOOLS/TOOLSNODRAW"');
+    if (replaced !== s.raw) {
+      edits.push({ start: s.start, end: s.end, replacement: replaced });
+      convertedIds.push(sid);
+    }
+  }
+
+  if (edits.length === 0) {
+    return { vmfText: text, convertedIds: [] };
+  }
+  edits.sort((a, b) => b.start - a.start);
+  let out = text;
+  for (const e of edits) {
+    out = out.slice(0, e.start) + e.replacement + out.slice(e.end);
+  }
+  return { vmfText: out, convertedIds };
 }
 
 const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|texture2|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture|phongexponenttexture|lightwarptexture|ambientoccltexture|masks1|masks2)"?\s+"?([^"\s]+)"?/gim;
@@ -1343,11 +1512,99 @@ export function auditAndRecoverMissingMapMaterials({
 /* -------------------------------------------------------------------------- */
 
 /**
+ * Single authoritative Source 1 / Garry's Mod VTF 7.5 incompatibility predicate.
+ * Exempts 6-face cubemaps/envmaps (`TEXTUREFLAGS_ENVMAP = 0x4000`) because GMod
+ * natively loads 6-face VTF 7.5 envmaps and rewriting them to 7.4 causes EOF errors.
+ */
+export function isVtf75IncompatibleForGmod(buf) {
+  if (!(buf instanceof Uint8Array) || buf.length < 24) return false;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.toString("ascii", 0, 4) !== "VTF\0") return false;
+  const major = b.readUInt32LE(4);
+  const minor = b.readUInt32LE(8);
+  if (major < 7 || (major === 7 && minor < 5)) return false;
+  const flags = b.readUInt32LE(20);
+  if ((flags & 0x4000) !== 0) return false;
+  return true;
+}
+
+const VTF_UNCOMP_BPP = new Map([
+  [0, 4], [1, 4], [2, 3], [3, 3], [11, 4], [12, 4], [16, 4],
+]);
+
+export function dxtLevelBytes(w, h, fmtId) {
+  const bx = Math.max(1, (w + 3) >> 2);
+  const by = Math.max(1, (h + 3) >> 2);
+  return bx * by * (fmtId === 13 || fmtId === 20 ? 8 : 16);
+}
+
+/**
+ * Parse VTF 7.0..7.5 header and locate the exact `[imageDataOffset, imageDataEnd)` range.
+ * Handles 64-byte VTF 7.0/7.1 headers, 80-byte VTF 7.2 headers, and VTF 7.3+ resource
+ * directories (clamping `imageDataEnd` before any trailing non-inline resources).
+ */
+export function getVtfImageDataRange(buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
+  if (b.length < 64 || b.toString("ascii", 0, 4) !== "VTF\0") return null;
+  const verMaj = b.readUInt32LE(4);
+  const verMin = b.readUInt32LE(8);
+  const headerSize = b.readUInt32LE(12);
+  const w = b.readUInt16LE(16);
+  const h = b.readUInt16LE(18);
+  const flags = b.readUInt32LE(20);
+  const frames = b.readUInt16LE(24) || 1;
+  const fmtId = b.readInt32LE(52);
+  const mipCount = b.readUInt8(56) || 1;
+  const lowFmt = b.readInt32LE(57);
+  const lowW = b.readUInt8(61);
+  const lowH = b.readUInt8(62);
+  const depth = (verMin >= 2 && headerSize >= 65 && b.length >= 65) ? (b.readUInt16LE(63) || 1) : 1;
+  if (verMaj !== 7 || frames !== 1 || depth > 1 || (flags & 0x4000) !== 0) return null;
+  if (headerSize < 64 || headerSize > b.length) return null;
+
+  let imageDataOffset = -1;
+  let imageDataEnd = b.length;
+  if (verMin <= 2) {
+    let lowBytes = 0;
+    if (lowFmt === -1 || lowW === 0 || lowH === 0) {
+      lowBytes = 0;
+    } else if (lowFmt === 13 || lowFmt === 14 || lowFmt === 15 || lowFmt === 20) {
+      lowBytes = dxtLevelBytes(lowW, lowH, lowFmt);
+    } else if (VTF_UNCOMP_BPP.has(lowFmt)) {
+      lowBytes = lowW * lowH * VTF_UNCOMP_BPP.get(lowFmt);
+    } else {
+      return null;
+    }
+    imageDataOffset = headerSize + lowBytes;
+  } else {
+    if (b.length < 80 || headerSize < 80) return null;
+    const numRes = b.readUInt32LE(68);
+    if (80 + numRes * 8 > b.length) return null;
+    const offsets = [];
+    for (let i = 0; i < numRes; i++) {
+      const off = 80 + i * 8;
+      const t0 = b[off], t1 = b[off + 1], t2 = b[off + 2];
+      const rFlags = b[off + 3];
+      const rOff = b.readUInt32LE(off + 4);
+      if (!(rFlags & 0x02)) offsets.push({ tag: (t0 | (t1 << 8) | (t2 << 16)), off: rOff });
+      if (t0 === 0x30 && t1 === 0x00 && t2 === 0x00) imageDataOffset = rOff;
+    }
+    if (imageDataOffset < 0) return null;
+    for (const r of offsets) {
+      if (r.off > imageDataOffset && r.off < imageDataEnd) imageDataEnd = r.off;
+    }
+  }
+  if (imageDataOffset < 0 || imageDataOffset > imageDataEnd) return null;
+  return { verMaj, verMin, headerSize, w, h, flags, frames, fmtId, mipCount, imageDataOffset, imageDataEnd };
+}
+
+/**
  * Downgrade a CS:GO VTF v7.5 buffer header in-place (on a copy) to v7.4 so
  * Source 1 v20 / Garry's Mod can load it without falling back to purple-black.
+ * Preserves 6-face VTF 7.5 cubemaps/envmaps (`TEXTUREFLAGS_ENVMAP = 0x4000`).
  */
 export function downgradeVtf75Buffer(buf) {
-  if (!(buf instanceof Uint8Array) || buf.length < 16) {
+  if (!(buf instanceof Uint8Array) || buf.length < 24) {
     return { changed: false, version: null, buffer: buf };
   }
   const b = Buffer.from(buf);
@@ -1356,12 +1613,14 @@ export function downgradeVtf75Buffer(buf) {
   }
   const major = b.readUInt32LE(4);
   const minor = b.readUInt32LE(8);
-  if (major === 7 && minor >= 5) {
-    const out = Buffer.from(b);
-    out.writeUInt32LE(4, 8);
-    return { changed: true, fromVersion: `${major}.${minor}`, toVersion: "7.4", buffer: out };
+  if (!isVtf75IncompatibleForGmod(b)) {
+    const flags = b.readUInt32LE(20);
+    const reason = (major === 7 && minor >= 5 && (flags & 0x4000) !== 0) ? "envmap_v75_6face_preserve" : undefined;
+    return { changed: false, version: `${major}.${minor}`, ...(reason ? { reason } : {}), buffer: b };
   }
-  return { changed: false, version: `${major}.${minor}`, buffer: b };
+  const out = Buffer.from(b);
+  out.writeUInt32LE(4, 8);
+  return { changed: true, fromVersion: `${major}.${minor}`, toVersion: "7.4", buffer: out };
 }
 
 /**
@@ -1470,10 +1729,10 @@ export function enforceStrictAssetGate({
         const vHit = resolveAsset(vtf);
         if (!vHit?.found) {
           missingVtfs.push({ path: vtf, fromVmt: vmtPath });
-        } else if (vHit.content && vHit.content.length >= 12 && Buffer.from(vHit.content).toString("ascii", 0, 4) === "VTF\0") {
+        } else if (vHit.content && isVtf75IncompatibleForGmod(vHit.content)) {
           const b = Buffer.from(vHit.content);
           const maj = b.readUInt32LE(4), min = b.readUInt32LE(8);
-          if (maj > 7 || (maj === 7 && min >= 5)) incompatibleVtfs.push({ path: vtf, version: `${maj}.${min}` });
+          incompatibleVtfs.push({ path: vtf, version: `${maj}.${min}` });
         }
       }
     }
@@ -1493,11 +1752,16 @@ export function enforceStrictAssetGate({
     }
   }
 
+  const seenIncompatible = new Set(incompatibleVtfs.map((x) => x.path.toLowerCase()));
   for (const item of vtfBuffers) {
     const b = Buffer.from(item.content || []);
-    if (b.length >= 12 && b.toString("ascii", 0, 4) === "VTF\0") {
-      const maj = b.readUInt32LE(4), min = b.readUInt32LE(8);
-      if (maj > 7 || (maj === 7 && min >= 5)) incompatibleVtfs.push({ path: item.path, version: `${maj}.${min}` });
+    if (isVtf75IncompatibleForGmod(b)) {
+      const pKey = String(item.path || "").toLowerCase();
+      if (!seenIncompatible.has(pKey)) {
+        seenIncompatible.add(pKey);
+        const maj = b.readUInt32LE(4), min = b.readUInt32LE(8);
+        incompatibleVtfs.push({ path: item.path, version: `${maj}.${min}` });
+      }
     }
   }
 
@@ -2010,6 +2274,8 @@ export function mergeStaticFuncIllusionaries(vmfText, { cellSize = 1024 } = {}) 
       gx, gy, gz,
       kv("rendermode"), kv("renderfx"), kv("rendercolor"), kv("renderamt"),
       kv("disableshadows"), kv("disablereceiveshadows"),
+      kv("spawnflags"), kv("fademindist"), kv("fademaxdist"),
+      kv("StartDisabled"), kv("solidity"),
     ].join("|");
 
     if (!buckets.has(bucketKey)) buckets.set(bucketKey, []);
@@ -2091,14 +2357,40 @@ export function analyzeVtfAlphaDistribution(vtfBuffer, { maxMidAlphaRatio = 0.02
 
   let mipBytes = -1;
   if (format === 0 || format === 1 || format === 12) mipBytes = total * 4;
-  else if (format === 13 || format === 20) mipBytes = Math.max(1, Math.ceil(width / 4)) * Math.max(1, Math.ceil(height / 4)) * 8;
-  else if (format === 14 || format === 15) mipBytes = Math.max(1, Math.ceil(width / 4)) * Math.max(1, Math.ceil(height / 4)) * 16;
+  else if (format === 13 || format === 20) mipBytes = dxtLevelBytes(width, height, format);
+  else if (format === 14 || format === 15) mipBytes = dxtLevelBytes(width, height, format);
   else return { ok: false, reason: `unsupported_format_${format}`, width, height, format, isBinaryCutout: false };
 
-  if (buf.length < 64 + mipBytes) {
+  // Compute exact highest-mip offset using VTF 7.0..7.5 header + resource directory bounds
+  let start = -1;
+  const range = getVtfImageDataRange(buf);
+  if (range) {
+    let expectedTotal = 0;
+    for (let m = range.mipCount - 1; m >= 0; m--) {
+      const mw = Math.max(1, width >> m);
+      const mh = Math.max(1, height >> m);
+      expectedTotal += (format === 0 || format === 1 || format === 12)
+        ? mw * mh * 4
+        : dxtLevelBytes(mw, mh, format);
+    }
+    if (range.imageDataOffset + expectedTotal <= range.imageDataEnd) {
+      start = range.imageDataOffset + expectedTotal - mipBytes;
+    } else if (range.imageDataEnd - range.imageDataOffset >= mipBytes) {
+      start = range.imageDataEnd - mipBytes;
+    }
+  } else {
+    const flags = buf.readUInt32LE(20);
+    if ((flags & 0x4000) !== 0) {
+      return { ok: false, reason: "cubemap_vtf", width, height, format, isBinaryCutout: false };
+    }
+    if (buf.length >= 64 + mipBytes) {
+      start = buf.length - mipBytes;
+    }
+  }
+
+  if (start < 0 || start + mipBytes > buf.length) {
     return { ok: false, reason: "truncated_vtf", width, height, format, isBinaryCutout: false };
   }
-  const start = buf.length - mipBytes;
   let transparent = 0;
   let midAlpha = 0;
   let opaque = 0;

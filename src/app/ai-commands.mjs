@@ -335,7 +335,11 @@ define({
         throw new CommandError("INPUT_INVALID", "assets.materials optimize_vmt requires relPath and vmtText", {
           field: !params.relPath ? "params.relPath" : "params.vmtText"});
       }
-      return {schema: COMMAND_SCHEMA, vmtOptimization: optimizeVmtText(params.relPath, params.vmtText, params.vmtOptions ?? {})};
+      const vmtOpts = {...(params.vmtOptions ?? {})};
+      if (params.vtfPath && existsSync(open.resolvePath(params.vtfPath))) {
+        vmtOpts.vtfBuffer = readFileSync(open.resolvePath(params.vtfPath));
+      }
+      return {schema: COMMAND_SCHEMA, vmtOptimization: optimizeVmtText(params.relPath, params.vmtText, vmtOpts)};
     }
     if (params.op === "optimize_vtf") {
       if (!params.vtfPath || !existsSync(open.resolvePath(params.vtfPath))) {

@@ -382,26 +382,64 @@ test("P1.1: map-root-optimizer primitives run deterministically and pass all 5 c
   assert.equal(clusters.buildings.length, 1);
 });
 
-test("P1.1: optimizeVmtText cleanly upgrades water, glass Refract, and foliage Early-Z VMTs", () => {
+test("P1.1: optimizeVmtText cleanly upgrades water, glass Refract, and pixel-proven Early-Z VMTs", () => {
   const w1 = optimizeVmtText("materials/dev/dev_water3_exp.vmt", 'Water\n{\n$forceexpensive 1\n$reflecttexture _rt_WaterReflection\n}\n');
   assert.equal(w1.changed, true);
   assert.equal(w1.reason, "WATER_FORCEEXPENSIVE_DELEGATED_TO_LOD");
   assert.ok(!w1.text.includes("$forceexpensive 1"));
 
-  const w2 = optimizeVmtText("materials/liquids/militiawater.vmt", '"Water"\n{\n\t"$refracttexture" "_rt_WaterRefraction"\n}\n');
+  const w2 = optimizeVmtText("materials/liquids/custom_puddle.vmt", '"Water"\n{\n\t"$refractamount" "0"\n\t"$refracttexture" "_rt_WaterRefraction"\n}\n');
   assert.equal(w2.changed, true);
   assert.equal(w2.reason, "MICRO_WATER_REFRACT_REMOVED");
   assert.ok(w2.text.includes('"$forcecheap" "1"'));
 
-  const g1 = optimizeVmtText("materials/glass/door01_glass_diff.vmt", 'Refract\n{\n$refractamount ".015"\n$bluramount "1"\n}\n');
+  // Refract glass without $basetexture or explicit fallback must Fail-Closed skip (no purple-black checkerboard)
+  const gSkip = optimizeVmtText("materials/glass/door01_glass_diff.vmt", 'Refract\n{\n$refractamount ".015"\n$bluramount "1"\n}\n');
+  assert.equal(gSkip.changed, false);
+  assert.equal(gSkip.reason, "GLASS_REFRACT_NO_BASETEXTURE_SKIPPED");
+
+  // Refract glass with $basetexture preserves original texture
+  const g1 = optimizeVmtText("materials/glass/door01_glass_diff.vmt", 'Refract\n{\n"$basetexture" "glass/custom_pane"\n$refractamount ".015"\n}\n');
   assert.equal(g1.changed, true);
   assert.equal(g1.reason, "GLASS_REFRACT_TO_ENVMAP");
   assert.ok(g1.text.includes('"VertexLitGeneric"'));
+  assert.ok(g1.text.includes('"glass/custom_pane"'));
 
-  const f1 = optimizeVmtText("materials/models/foliage/tree5_1.vmt", '"VertexLitGeneric"\n{\n\t"$translucent" "1"\n}\n');
-  assert.equal(f1.changed, true);
-  assert.equal(f1.reason, "FOLIAGE_EARLYZ_ALPHATEST");
-  assert.ok(f1.text.includes('"$alphatest" "1"'));
+  // Refract glass with explicit fallback texture succeeds
+  const g2 = optimizeVmtText("materials/glass/door01_glass_diff.vmt", 'Refract\n{\n$refractamount ".015"\n}\n', {
+    glassFallbackTexture: "glass/glasswindow007a",
+  });
+  assert.equal(g2.changed, true);
+  assert.ok(g2.text.includes('"glass/glasswindow007a"'));
+
+  // $translucent -> $alphatest requires real VTF pixel-alpha proof (Fail-Closed skip without VTF)
+  const fNoVtf = optimizeVmtText("materials/models/foliage/tree5_1.vmt", '"VertexLitGeneric"\n{\n\t"$translucent" "1"\n}\n');
+  assert.equal(fNoVtf.changed, false);
+  assert.equal(fNoVtf.reason, "CUTOUT_NO_VTF_SKIPPED");
+
+  // Synthetic 4x4 RGBA8888 VTF 7.2 with binary cutout alpha (0 and 255 only) -> upgraded to $alphatest
+  const makeRgbaVtf = (alphaAt) => {
+    const hdr = Buffer.alloc(80);
+    hdr.write("VTF\0", 0, "ascii");
+    hdr.writeUInt32LE(7, 4); hdr.writeUInt32LE(2, 8); hdr.writeUInt32LE(80, 12);
+    hdr.writeUInt16LE(4, 16); hdr.writeUInt16LE(4, 18);
+    hdr.writeUInt16LE(1, 24); hdr.writeInt32LE(0, 52);
+    hdr.writeUInt8(1, 56); hdr.writeInt32LE(-1, 57); hdr.writeUInt16LE(1, 63);
+    const px = Buffer.alloc(4 * 4 * 4);
+    for (let i = 0; i < 16; i++) { px[i * 4 + 3] = alphaAt(i); }
+    return Buffer.concat([hdr, px]);
+  };
+  const binaryVtf = makeRgbaVtf((i) => (i < 8 ? 0 : 255));
+  const fBinary = optimizeVmtText("materials/custom/any_name_cutout.vmt", '"VertexLitGeneric"\n{\n\t"$translucent" "1"\n}\n', { vtfBuffer: binaryVtf });
+  assert.equal(fBinary.changed, true);
+  assert.equal(fBinary.reason, "FOLIAGE_EARLYZ_ALPHATEST");
+  assert.ok(fBinary.text.includes('"$alphatest" "1"'));
+
+  // Semi-transparent glass VTF (alpha=128) -> preserved as $translucent (never broken!)
+  const glassVtf = makeRgbaVtf(() => 128);
+  const fGlass = optimizeVmtText("materials/models/foliage/glass_leaf.vmt", '"VertexLitGeneric"\n{\n\t"$translucent" "1"\n}\n', { vtfBuffer: glassVtf });
+  assert.equal(fGlass.changed, false);
+  assert.equal(fGlass.reason, "CUTOUT_GRADIENT_ALPHA_PRESERVED");
 });
 
 test("P1.6: native VTF binary recompression (RGBA8888 -> DXT1/DXT5) and lossless Mip0-Strip downscale preserve valid headers & exact byte lengths", () => {
@@ -802,11 +840,23 @@ entity { "id" "21" "classname" "prop_dynamic" "model" "models/test/no_static.mdl
     assert.ok(session.docText().includes('"classname" "prop_static"'));
     assert.ok(session.docText().includes('"classname" "prop_dynamic"'));
 
-    // 3. 18-command mounting: assets.materials op:"optimize_vmt" + failure path op:"audit_gma"
+    // 3. 18-command mounting: assets.materials op:"optimize_vmt" (via real VTF pixel proof) + failure path op:"audit_gma"
+    const vtfPath = join(dir, "leaves01.vtf");
+    const vtfHdr = Buffer.alloc(80);
+    vtfHdr.write("VTF\0", 0, "ascii");
+    vtfHdr.writeUInt32LE(7, 4); vtfHdr.writeUInt32LE(2, 8); vtfHdr.writeUInt32LE(80, 12);
+    vtfHdr.writeUInt16LE(4, 16); vtfHdr.writeUInt16LE(4, 18);
+    vtfHdr.writeUInt16LE(1, 24); vtfHdr.writeInt32LE(0, 52);
+    vtfHdr.writeUInt8(1, 56); vtfHdr.writeInt32LE(-1, 57); vtfHdr.writeUInt16LE(1, 63);
+    const vtfPx = Buffer.alloc(4 * 4 * 4);
+    for (let i = 0; i < 16; i++) vtfPx[i * 4 + 3] = i < 8 ? 0 : 255;
+    writeFileSync(vtfPath, Buffer.concat([vtfHdr, vtfPx]));
+
     const vmtRes = session.exec("assets.materials", {
       op: "optimize_vmt",
       relPath: "materials/nature/leaves01.vmt",
       vmtText: '"LightmappedGeneric"\n{\n\t"$basetexture" "nature/leaves01"\n\t"$translucent" 1\n}\n',
+      vtfPath,
     });
     assert.equal(vmtRes.ok, true, JSON.stringify(vmtRes));
     assert.equal(vmtRes.result.vmtOptimization.changed, true);

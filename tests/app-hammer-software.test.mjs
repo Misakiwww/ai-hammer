@@ -21,6 +21,7 @@ import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {PassThrough} from "node:stream";
 import {HammerSession, SESSION_SCHEMA} from "../src/app/hammer-session.mjs";
+import {resolveGameSubpath} from "../src/steam-paths.mjs";
 import {AI_COMMANDS, COMMAND_NAMES, CommandError, formatSelfHealingError,
   getCommandHelp, listCommands, validateCommandInput} from "../src/app/ai-commands.mjs";
 import {MCP_PROTOCOL_VERSIONS, MCP_TOOLS, SERVER_INFO, createMcpServer}
@@ -401,7 +402,7 @@ test("a whole room is authored through the 18 commands alone and round-trips", (
 /* ============================ 2b. every command, on a real repository map */
 
 const FIXTURE_VMF = join(ROOT, "fixtures/residential-living.vmf");
-const CSS_VPK = "E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike/cstrike_pak_dir.vpk";
+const CSS_VPK = resolveGameSubpath("Counter-Strike Source", "cstrike/cstrike_pak_dir.vpk");
 const contentSkip = existsSync(CSS_VPK)
   ? false : "no installed Counter-Strike: Source VPK is shared with this checkout";
 

@@ -19,6 +19,12 @@
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { createAssetSource } from "./source-asset-resolve.mjs";
+import {
+  analyzeVtfAlphaDistribution,
+  dxtLevelBytes,
+  getVtfImageDataRange,
+  isVtf75IncompatibleForGmod,
+} from "./source-porting-extensions.mjs";
 import { parseVmf } from "./vmf-lossless.mjs";
 
 export const ASSET_OPTIMIZER_SCHEMA = "source1-gma-asset-optimizer-v1";
@@ -33,18 +39,26 @@ const UNCOMPRESSED_VTF_FORMATS = new Set([
   "RGBA8888", "ABGR8888", "RGB888", "BGR888", "ARGB8888", "BGRA8888", "BGRX8888",
 ]);
 
-const FOLIAGE_OR_FENCE_RE = /(foliage|leaf|leaves|tree|bush|hedge|plant|grass|fence|grate|chain|wire|ivy|vine|shrub|weed|bananaleaf)/i;
 const LUT_OR_UI_WHITELIST_RE = /(lightwarp|colorcorrection|vgui\/|hud\/|sprites\/|effects\/)/i;
 
 /**
- * Deterministic VMT shader optimizer for water, Refract glass, and Early-Z foliage/fences.
+ * Deterministic VMT shader optimizer for water, Refract glass, and Early-Z cutouts.
+ * Zero map-name or filename heuristics:
+ *   - Micro-water detected via explicit list OR `$refractamount` numerically equal to 0.
+ *   - Refract glass preserves original `$basetexture` (or explicit `glassFallbackTexture`;
+ *     Fail-Closed skips when neither is available to prevent purple-black checkerboards).
+ *   - `$translucent 1` -> `$alphatest 1` requires real VTF pixel-alpha proof via
+ *     `analyzeVtfAlphaDistribution(vtfBuffer)` (Fail-Closed skips when `vtfBuffer` absent).
  * Returns `{ changed, reason, text }`.
  */
 export function optimizeVmtText(relPath, rawText, {
   allowWaterLodDeForce = true,
-  microWaterNoRefractMaterials = ["materials/liquids/militiawater.vmt", "materials/brush/beach/misc/beach_sea_water.vmt"],
+  microWaterNoRefractMaterials = [],
   replaceGlassRefract = true,
+  glassFallbackTexture = null,
   upgradeFoliageTranslucentToAlphatest = true,
+  vtfBuffer = null,
+  maxMidAlphaRatio = 0.02,
 } = {}) {
   const pathLow = relPath.toLowerCase().replaceAll("\\", "/");
   const clean = rawText.replace(/\/\/[^\r\n]*/g, "");
@@ -53,8 +67,11 @@ export function optimizeVmtText(relPath, rawText, {
 
   // 1. Water VMTs
   if (shader === "water") {
-    if (microWaterNoRefractMaterials.includes(pathLow)) {
-      // Remove $refracttexture & force cheap cubemap reflection on tiny decorative puddles / refractamount=0 water
+    const refractAmtMatch = clean.match(/\$refractamount"?\s+"?([^"\s}]+)"?/i);
+    const isZeroRefract = refractAmtMatch !== null && Number.isFinite(Number(refractAmtMatch[1])) && Number(refractAmtMatch[1]) === 0;
+    const isExplicitMicroWater = Array.isArray(microWaterNoRefractMaterials)
+      && microWaterNoRefractMaterials.some((m) => String(m).toLowerCase().replaceAll("\\", "/") === pathLow);
+    if (isExplicitMicroWater || isZeroRefract) {
       let out = rawText
         .replace(/^\s*"?\$refracttexture"?[^\r\n]*$/gim, "// [ai-hammer P1] removed useless micro-water refraction RT pass")
         .replace(/^\s*"?\$forceexpensive"?[^\r\n]*$/gim, "");
@@ -65,11 +82,9 @@ export function optimizeVmtText(relPath, rawText, {
       }
       return { changed: out !== rawText, reason: "MICRO_WATER_REFRACT_REMOVED", text: out };
     }
-    if (allowWaterLodDeForce && /\$forceexpensive\s+"?1"?/i.test(clean)) {
-      // Remove hardcoded $forceexpensive 1 so water_lod_control can keep near-field 100% expensive
-      // and smoothly downgrade >4200u distant views!
+    if (allowWaterLodDeForce && /\$forceexpensive"?\s+"?1"?/i.test(clean)) {
       let out = rawText.replace(/^\s*"?\$forceexpensive"?\s+"?1"?[^\r\n]*$/gim, '// [ai-hammer P1] delegated to water_lod_control (near-true / far-cheap)');
-      if (!/\$envmap\s+"?env_cubemap"?/i.test(clean)) {
+      if (!/\$envmap"?\s+"?env_cubemap"?/i.test(clean)) {
         out = out.replace(/\{/, '{\r\n\t"$envmap" "env_cubemap"');
       }
       return { changed: out !== rawText, reason: "WATER_FORCEEXPENSIVE_DELEGATED_TO_LOD", text: out };
@@ -79,16 +94,23 @@ export function optimizeVmtText(relPath, rawText, {
 
   // 2. Refract glass doors & windows -> crisp translucent Envmap glass (zero _rt_FullFrameFB copy stall!)
   if (replaceGlassRefract && shader === "refract" && pathLow.includes("glass")) {
-    const isModel = /\$model\s+"?1"?/i.test(clean) || pathLow.includes("door");
+    const baseTexMatch = clean.match(/\$basetexture"?\s+("[^"]+"|\S+)/i);
+    const resolvedBaseTex = baseTexMatch
+      ? baseTexMatch[1]
+      : (glassFallbackTexture ? `"${String(glassFallbackTexture).replace(/^"|"$/g, "")}"` : null);
+    if (!resolvedBaseTex) {
+      return { changed: false, reason: "GLASS_REFRACT_NO_BASETEXTURE_SKIPPED", text: rawText };
+    }
+    const isModel = /\$model"?\s+"?1"?/i.test(clean) || pathLow.includes("door");
     const targetShader = isModel ? "VertexLitGeneric" : "LightmappedGeneric";
-    const tintMatch = clean.match(/\$refracttint\s+("[^"]+"|\S+)/i);
-    const envTintMatch = clean.match(/\$envmaptint\s+("[^"]+"|\S+)/i);
-    const normMatch = clean.match(/\$normalmap\s+("[^"]+"|\S+)/i);
+    const tintMatch = clean.match(/\$refracttint"?\s+("[^"]+"|\S+)/i);
+    const envTintMatch = clean.match(/\$envmaptint"?\s+("[^"]+"|\S+)/i);
+    const normMatch = clean.match(/\$normalmap"?\s+("[^"]+"|\S+)/i);
     const out = [
       `"${targetShader}"`,
       `{`,
       `\t// [ai-hammer P1] replaced full-screen Refract copy stall with translucent envmap glass`,
-      `\t"$basetexture" "glass/glasswindow007a"`,
+      `\t"$basetexture" ${resolvedBaseTex}`,
       `\t"$translucent" "1"`,
       `\t"$alpha" "0.35"`,
       `\t"$color2" ${tintMatch ? tintMatch[1] : '"{225 235 255}"'}`,
@@ -101,14 +123,22 @@ export function optimizeVmtText(relPath, rawText, {
     return { changed: true, reason: "GLASS_REFRACT_TO_ENVMAP", text: out };
   }
 
-  // 3. Foliage / fence / grate `$translucent 1` -> `$alphatest 1` (restores Early-Z!)
-  if (upgradeFoliageTranslucentToAlphatest && FOLIAGE_OR_FENCE_RE.test(pathLow)) {
+  // 3. Binary-alpha cutout `$translucent 1` -> `$alphatest 1` (proven via real VTF pixel alpha!)
+  if (upgradeFoliageTranslucentToAlphatest && (shader === "vertexlitgeneric" || shader === "lightmappedgeneric")) {
     const hasTrans = /["\s]\$translucent["\s]+"?1"?/i.test(clean);
     const hasAlpha = /["\s]\$alphatest["\s]+"?1"?/i.test(clean);
-    if (hasTrans && !hasAlpha) {
+    const hasCustomAlpha = /["\s]\$alpha["\s]+/i.test(clean) || /["\s]\$additive["\s]+"?1"?/i.test(clean);
+    if (hasTrans && !hasAlpha && !hasCustomAlpha) {
+      if (!vtfBuffer) {
+        return { changed: false, reason: "CUTOUT_NO_VTF_SKIPPED", text: rawText };
+      }
+      const analysis = analyzeVtfAlphaDistribution(vtfBuffer, { maxMidAlphaRatio });
+      if (!analysis.ok || !analysis.isBinaryCutout) {
+        return { changed: false, reason: "CUTOUT_GRADIENT_ALPHA_PRESERVED", text: rawText };
+      }
       const out = rawText.replace(
         /("?\$translucent"?\s+"?1"?)/gi,
-        '"$alphatest" "1"\r\n\t"$alphatestreference" "0.45"\r\n\t// [ai-hammer P1] restored Early-Z over $translucent',
+        '"$alphatest" "1"\r\n\t"$alphatestreference" "0.45"\r\n\t// [ai-hammer P1] restored Early-Z over $translucent (verified binary alpha)',
       );
       return { changed: out !== rawText, reason: "FOLIAGE_EARLYZ_ALPHATEST", text: out };
     }
@@ -148,6 +178,7 @@ export function auditGmaAssets(gmaPath, vmfBytes = null) {
   }
 
   const vmtTargets = [];
+  let vmtSkippedNoVtfCount = 0;
   const vtfNoMipTargets = [];
   const vtfUncompressedTargets = [];
   const vtf2kClutterTargets = [];
@@ -191,11 +222,23 @@ export function auditGmaAssets(gmaPath, vmfBytes = null) {
         const b = Buffer.alloc(ent.bytes);
         readSync(fd, b, 0, ent.bytes, ent.absoluteOffset);
         const txt = b.toString("utf8");
-        const res = optimizeVmtText(k, txt);
+        const cleanTxt = txt.replace(/\/\/[^\r\n]*/g, "");
+        const baseMatch = cleanTxt.match(/\$basetexture["\s]+"?([^"\r\n\s}]+)"?/i);
+        let vtfBuffer = null;
+        if (baseMatch) {
+          const baseKey = `materials/${baseMatch[1].toLowerCase().replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//, "").replace(/\.vtf$/, "")}.vtf`;
+          const vtfEnt = gmaSrc.entries.get(baseKey);
+          if (vtfEnt && Number.isSafeInteger(vtfEnt.absoluteOffset) && vtfEnt.bytes >= 64 && vtfEnt.bytes <= 32 * 1024 * 1024) {
+            vtfBuffer = Buffer.alloc(vtfEnt.bytes);
+            readSync(fd, vtfBuffer, 0, vtfEnt.bytes, vtfEnt.absoluteOffset);
+          }
+        }
+        const res = optimizeVmtText(k, txt, { vtfBuffer });
         if (res.changed) vmtTargets.push({ path: k, reason: res.reason });
+        else if (res.reason === "CUTOUT_NO_VTF_SKIPPED") vmtSkippedNoVtfCount++;
         const texRe = /\$(?:basetexture2?|bumpmap2?|normalmap|detail|envmapmask|phongexponenttexture|blendmodulatetexture|selfillummask|refracttinttexture)["\s]+"?([^"\r\n\s}]+)"?/gi;
         let m;
-        while ((m = texRe.exec(txt.replace(/\/\/[^\r\n]*/g, ""))) !== null) {
+        while ((m = texRe.exec(cleanTxt)) !== null) {
           referencedVtfs.add(`materials/${m[1].toLowerCase().replaceAll("\\", "/").replace(/\.vtf$/, "")}.vtf`);
         }
       } else if (k.endsWith(".vtf") && ent.bytes >= 64) {
@@ -228,6 +271,7 @@ export function auditGmaAssets(gmaPath, vmfBytes = null) {
     mdlBboxMap,
     summary: {
       vmtOptimizationTargets: vmtTargets.length,
+      vmtSkippedNoVtfCount,
       vtfNoMipOrMissingMipTargets: vtfNoMipTargets.length,
       vtfUncompressedTargets: vtfUncompressedTargets.length,
       vtfUncompressedMB: +vtfUncompressedTargets.reduce((a, x) => a + x.mb, 0).toFixed(1),
@@ -257,62 +301,6 @@ const UNCOMP_FMT_META = new Map([
   [12, { name: "BGRA8888", bpp: 4, hasAlpha: true }],
   [16, { name: "BGRX8888", bpp: 4, hasAlpha: false }],
 ]);
-
-function dxtLevelBytes(w, h, fmtId) {
-  const bx = Math.max(1, (w + 3) >> 2);
-  const by = Math.max(1, (h + 3) >> 2);
-  return bx * by * (fmtId === 13 ? 8 : 16);
-}
-
-function getVtfImageDataRange(buf) {
-  if (buf.length < 80 || buf.toString("ascii", 0, 4) !== "VTF\0") return null;
-  const verMaj = buf.readUInt32LE(4);
-  const verMin = buf.readUInt32LE(8);
-  const headerSize = buf.readUInt32LE(12);
-  const w = buf.readUInt16LE(16);
-  const h = buf.readUInt16LE(18);
-  const flags = buf.readUInt32LE(20);
-  const frames = buf.readUInt16LE(24);
-  const fmtId = buf.readInt32LE(52);
-  const mipCount = buf.readUInt8(56);
-  const lowFmt = buf.readInt32LE(57);
-  const lowW = buf.readUInt8(61);
-  const lowH = buf.readUInt8(62);
-  const depth = buf.readUInt16LE(63) || 1;
-  if (verMaj !== 7 || frames !== 1 || depth > 1 || (flags & 0x4000)) return null;
-
-  let imageDataOffset = -1;
-  let imageDataEnd = buf.length;
-  if (verMin <= 2) {
-    let lowBytes = 0;
-    if (lowFmt === 13 && lowW > 0 && lowH > 0) lowBytes = dxtLevelBytes(lowW, lowH, 13);
-    else if (lowFmt === 15 && lowW > 0 && lowH > 0) lowBytes = dxtLevelBytes(lowW, lowH, 15);
-    else if (lowFmt >= 0 && UNCOMP_FMT_META.has(lowFmt) && lowW > 0 && lowH > 0) {
-      lowBytes = lowW * lowH * UNCOMP_FMT_META.get(lowFmt).bpp;
-    } else if (lowFmt !== -1) {
-      return null;
-    }
-    imageDataOffset = headerSize + lowBytes;
-  } else {
-    const numRes = buf.readUInt32LE(68);
-    if (80 + numRes * 8 > buf.length) return null;
-    const offsets = [];
-    for (let i = 0; i < numRes; i++) {
-      const off = 80 + i * 8;
-      const t0 = buf[off], t1 = buf[off + 1], t2 = buf[off + 2];
-      const rFlags = buf[off + 3];
-      const rOff = buf.readUInt32LE(off + 4);
-      if (!(rFlags & 0x02)) offsets.push({ tag: (t0 | (t1 << 8) | (t2 << 16)), off: rOff });
-      if (t0 === 0x30 && t1 === 0x00 && t2 === 0x00) imageDataOffset = rOff;
-    }
-    if (imageDataOffset < 0) return null;
-    // Check if any non-inline resource lies strictly after imageDataOffset
-    for (const r of offsets) {
-      if (r.off > imageDataOffset && r.off < imageDataEnd) imageDataEnd = r.off;
-    }
-  }
-  return { verMaj, verMin, headerSize, w, h, flags, frames, fmtId, mipCount, imageDataOffset, imageDataEnd };
-}
 
 /**
  * Zero-recompression lossless downscale of mipmapped DXT1/DXT5 VTFs (7.2 / 7.3 / 7.4)
@@ -671,12 +659,7 @@ export function downgradeVtf75To74(buf) {
   if (major !== 7 || minor !== 5) {
     return { changed: false, reason: `version_${major}_${minor}`, major, minor };
   }
-  // VTF 7.5 cubemaps/envmaps (TEXTUREFLAGS_ENVMAP = 0x4000) store 6 faces (no 7th
-  // spheremap face). Rewriting 7.5 -> 7.4 without synthesizing face 7 causes GMod
-  // to read past EOF (`Cannot read ... bytes, only ... available`); GMod natively
-  // loads 6-face VTF 7.5 envmaps (its own vbsp.exe writes them as 7.5).
-  const flags = src.readUInt32LE(20);
-  if ((flags & 0x4000) !== 0) {
+  if (!isVtf75IncompatibleForGmod(src)) {
     return { changed: false, reason: "envmap_v75_6face_preserve", major, minor };
   }
   const out = Buffer.from(src);

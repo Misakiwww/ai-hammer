@@ -626,25 +626,6 @@ export function auditBranchCompatibility(vmfInput, {
         if (CSGO_UNSUPPORTED_KEYVALUES.has(kl)) {
           unsupportedKeyvalues.push({ id, classname: cls, key: child.key, value: val });
         }
-        if (cls.startsWith("trigger_") && kl === "spawnflags") {
-          const sf = Number.parseInt(String(child.value || "").trim(), 10);
-          if (Number.isFinite(sf) && (sf & 4096) !== 0) {
-            const cleaned = sf & ~4096;
-            const repl = origLine.replace(`"${child.value}"`, `"${cleaned}"`);
-            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
-            stats.triggerDisallowBotsStripped++;
-            continue;
-          }
-        }
-
-        if (cls === "env_sun" && (kl === "material" || kl === "overlaymaterial")) {
-          const valLower = String(child.value || "").replaceAll("\\", "/").toLowerCase();
-          if (valLower.includes("nuke_sunflare") || valLower.includes("sunflare_001")) {
-            const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), '"sprites/light_glow02_add_noz"');
-            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
-            continue;
-          }
-        }
 
         if (cls === "game_player_equip") {
           if (Object.hasOwn(CSGO_WEAPON_REMAP, kl)) {
@@ -810,6 +791,7 @@ export function migrateVmfCompatibility(vmfInput, {
     keyvaluesStripped: 0,
     ioInputsStripped: 0,
     triggerDisallowBotsStripped: 0,
+    scaledStaticPropsConverted: 0,
   };
   const luaBridgeHints = { vscripts: [], templateBrushSpawns: [], constrainedWeapons: [] };
   const downgradeLedger = [];
@@ -876,6 +858,15 @@ export function migrateVmfCompatibility(vmfInput, {
       ? computeWeaponPlacementCompensation(normEntModel, pm.get("angles")?.value ?? "0 0 0", pm.get("origin")?.value ?? "0 0 0", modelBoxes)
       : { compensated: false };
 
+    // CS:GO sprp v11 non-1.0 uniformscale on prop_static -> prop_dynamic_override + modelscale
+    // Merged with portedSet branch below into ONE classname edit to prevent COMPAT_SPAN_OVERLAP.
+    const uniformScaleRaw = Number.parseFloat(String(pm.get("uniformscale")?.value ?? "1").trim());
+    const isScaledStaticProp = cls === "prop_static"
+      && Number.isFinite(uniformScaleRaw)
+      && uniformScaleRaw > 0.01
+      && uniformScaleRaw < 100
+      && Math.abs(uniformScaleRaw - 1) > 1e-3;
+
     // 2. Surgical edits inside kept entity block
     for (const child of ent.children ?? []) {
       if (child.kind === "pair") {
@@ -883,6 +874,20 @@ export function migrateVmfCompatibility(vmfInput, {
         const origLine = text.slice(child.span[0], child.span[1]);
 
         if (kl === "classname") {
+          if (isScaledStaticProp) {
+            const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), '"prop_dynamic_override"');
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            stats.classesRemapped++;
+            stats.scaledStaticPropsConverted = (stats.scaledStaticPropsConverted ?? 0) + 1;
+            downgradeLedger.push({
+              kind: "scaled_static_prop_to_dynamic_override",
+              id,
+              model: normEntModel,
+              scale: Number(uniformScaleRaw.toFixed(4)),
+              origin: pm.get("origin")?.value ?? "",
+            });
+            continue;
+          }
           if (cls === "prop_static" && portedSet.has(normEntModel)) {
             const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), '"prop_dynamic"');
             edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
@@ -938,6 +943,12 @@ export function migrateVmfCompatibility(vmfInput, {
           const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${viewComp.origin}"`);
           edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
           stats.weaponPlacementsCompensated++;
+          continue;
+        }
+
+        if (isScaledStaticProp && kl === "uniformscale") {
+          const repl = origLine.replace(/"uniformscale"/i, '"modelscale"');
+          edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
           continue;
         }
 

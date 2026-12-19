@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {inflateSync} from "node:zlib";
 import {VmfError} from "../src/vmf-lossless.mjs";
+import {resolveGameSubpath} from "../src/steam-paths.mjs";
 import {
   ORTHO_SCHEMA, TURNTABLE_SCHEMA, VIEW3D_SCHEMA, VIEWPORT_SCHEMA,
   autoGenerateViews, describeViewportModule, entityForward, parseLeakLine,
@@ -32,10 +33,10 @@ const VMF = join(ROOT, "fixtures", "residential-living.vmf");
 const PRT = join(ROOT, "fixtures", "compiled", "residential-living.prt");
 
 const VPK_CANDIDATES = [
-  "E:/SteamLibrary/steamapps/common/GarrysMod/garrysmod/garrysmod_dir.vpk",
-  "E:/SteamLibrary/steamapps/common/GarrysMod/sourceengine/hl2_misc_dir.vpk",
-  "E:/SteamLibrary/steamapps/common/GarrysMod/sourceengine/hl2_textures_dir.vpk",
-  "E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike/cstrike_pak_dir.vpk"
+  resolveGameSubpath("GarrysMod", "garrysmod/garrysmod_dir.vpk"),
+  resolveGameSubpath("GarrysMod", "sourceengine/hl2_misc_dir.vpk"),
+  resolveGameSubpath("GarrysMod", "sourceengine/hl2_textures_dir.vpk"),
+  resolveGameSubpath("Counter-Strike Source", "cstrike/cstrike_pak_dir.vpk"),
 ];
 const VPK = VPK_CANDIDATES.filter((path) => existsSync(path));
 const contentSkip = VPK.length > 0 ? false : "no installed Source VPK is shared with this checkout";

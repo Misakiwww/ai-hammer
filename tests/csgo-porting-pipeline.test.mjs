@@ -259,7 +259,7 @@ entity
 \t"id" "15"
 \t"classname" "logic_relay"
 \t"targetname" "r1"
-\t"vscripts" "jb_minigame.nut"
+\t"vscripts" "sample_minigame.nut"
 \tconnections
 \t{
 \t\t"OnTrigger" "h1,ShowHint,,0,-1"

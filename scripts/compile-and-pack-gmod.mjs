@@ -6,6 +6,7 @@
  * Usage:
  *   node scripts/compile-and-pack-gmod.mjs --map-dir <dir> --map <name> [--onlyents] [--no-compress] [--sync-gmod]
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -16,7 +17,18 @@ import {
   prepareGmodCompileDir,
   writePackListFile,
 } from "../src/source-porting-pipeline.mjs";
+import {
+  convertWorldClipSolidsToNodraw,
+  findSolidIdsNearPointfile,
+  promoteFuncDetailSolidsToWorld,
+} from "../src/source-porting-extensions.mjs";
 import { discoverSteamLibraries, resolveGameSubpath } from "../src/steam-paths.mjs";
+
+const MAX_LEAK_HEAL_ITERS = 8;
+
+function sha256Text(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+}
 
 function parseArgs(argv) {
   const args = { onlyents: false, compress: true, syncGmod: false };
@@ -68,15 +80,115 @@ function main() {
   fs.copyFileSync(srcVmf, workVmf);
 
   const timings = {};
+  const leakSelfHeal = {
+    iterations: 0,
+    sidecarStatus: "absent",
+    promotedFuncDetailSolidIds: [],
+    convertedWorldClipSolidIds: [],
+    steps: [],
+  };
   const tAll = Date.now();
   if (args.onlyents) {
+    if (!fs.existsSync(rawBsp)) {
+      throw new Error(`ONLYENTS_RAW_BSP_MISSING: Cannot run vbsp -onlyents without uncompressed raw BSP at ${rawBsp}. Run a full compile first.`);
+    }
     const s = runStage(path.join(binDir, "vbsp.exe"), ["-onlyents", "-game", compileDir, workVmf], "vbsp -onlyents");
     timings.vbsp = s.sec;
   } else {
-    const s1 = runStage(path.join(binDir, "vbsp.exe"), ["-game", compileDir, workVmf], "vbsp");
-    timings.vbsp = s1.sec;
-    if (/\*{4}\s*leaked\s*\*{4}/i.test(s1.stdout)) {
-      throw new Error(`VBSP reported a leak!\n${s1.stdout.slice(-1500)}`);
+    // Load demote sidecar once at entry and verify vmfSha256 (Fail-Closed on stale sidecar)
+    const sidecarPath = path.join(mapDir, `demote_sidecar_${args.mapName}.json`);
+    let sidecarActive = false;
+    let remainingDemotedIds = [];
+    if (fs.existsSync(sidecarPath)) {
+      try {
+        const sc = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
+        const curHash = sha256Text(fs.readFileSync(srcVmf, "utf8"));
+        if (sc?.vmfSha256 && sc.vmfSha256 === curHash && Array.isArray(sc.demotedSolidIds)) {
+          sidecarActive = true;
+          remainingDemotedIds = sc.demotedSolidIds.map(String);
+          leakSelfHeal.sidecarStatus = "verified";
+        } else {
+          leakSelfHeal.sidecarStatus = "stale_hash_ignored";
+        }
+      } catch {
+        leakSelfHeal.sidecarStatus = "parse_error_ignored";
+      }
+    }
+
+    let vbspSecTotal = 0;
+    let lastVbspStdout = "";
+    let sealed = false;
+    for (let iter = 0; iter <= MAX_LEAK_HEAL_ITERS; iter++) {
+      const s1 = runStage(path.join(binDir, "vbsp.exe"), ["-game", compileDir, workVmf], iter === 0 ? "vbsp" : `vbsp (heal #${iter})`);
+      vbspSecTotal += s1.sec;
+      lastVbspStdout = s1.stdout;
+      if (!/\*{4}\s*leaked\s*\*{4}/i.test(s1.stdout)) {
+        sealed = true;
+        break;
+      }
+      if (iter === MAX_LEAK_HEAL_ITERS) {
+        break;
+      }
+      const linPath = path.join(compileDir, `${args.mapName}.lin`);
+      if (!fs.existsSync(linPath)) {
+        throw new Error(`VBSP reported a leak but pointfile ${linPath} was not generated!\n${s1.stdout.slice(-1500)}`);
+      }
+      const linText = fs.readFileSync(linPath, "utf8");
+      const curVmfText = fs.readFileSync(workVmf, "utf8");
+      let nextVmfText = null;
+      let stepRecord = null;
+
+      // Branch (a): in-place promote demoted func_detail solids touching the leak polyline back to world
+      if (sidecarActive && remainingDemotedIds.length > 0) {
+        const nearDemoted = findSolidIdsNearPointfile(curVmfText, linText, {
+          candidateSolidIds: remainingDemotedIds,
+          radius: 24,
+        });
+        if (nearDemoted.length > 0) {
+          const prom = promoteFuncDetailSolidsToWorld(curVmfText, nearDemoted);
+          if (prom.promotedIds.length > 0) {
+            nextVmfText = prom.vmfText;
+            const promSet = new Set(prom.promotedIds);
+            remainingDemotedIds = remainingDemotedIds.filter((id) => !promSet.has(id));
+            leakSelfHeal.promotedFuncDetailSolidIds.push(...prom.promotedIds);
+            stepRecord = { iter: iter + 1, action: "promote_func_detail_to_world", solidIds: prom.promotedIds };
+          }
+        }
+      }
+
+      // Branch (b): in-place convert world-owned pure TOOLS/*CLIP* solids touching the leak polyline to TOOLS/TOOLSNODRAW
+      if (!nextVmfText) {
+        const nearAny = findSolidIdsNearPointfile(curVmfText, linText, { radius: 24 });
+        if (nearAny.length > 0) {
+          const conv = convertWorldClipSolidsToNodraw(curVmfText, nearAny);
+          if (conv.convertedIds.length > 0) {
+            nextVmfText = conv.vmfText;
+            leakSelfHeal.convertedWorldClipSolidIds.push(...conv.convertedIds);
+            stepRecord = { iter: iter + 1, action: "convert_world_clip_to_nodraw", solidIds: conv.convertedIds };
+          }
+        }
+      }
+
+      if (!nextVmfText || !stepRecord) {
+        throw new Error(`VBSP reported a leak and bounded in-place self-heal found no eligible candidate (steps=${JSON.stringify(leakSelfHeal.steps)}):\n${s1.stdout.slice(-1500)}`);
+      }
+
+      fs.writeFileSync(workVmf, nextVmfText, "utf8");
+      fs.writeFileSync(srcVmf, nextVmfText, "utf8");
+      if (sidecarActive) {
+        fs.writeFileSync(sidecarPath, JSON.stringify({
+          schema: "ai-hammer-demote-sidecar-v1",
+          map: args.mapName,
+          vmfSha256: sha256Text(nextVmfText),
+          demotedSolidIds: remainingDemotedIds,
+        }, null, 2), "utf8");
+      }
+      leakSelfHeal.iterations++;
+      leakSelfHeal.steps.push(stepRecord);
+    }
+    timings.vbsp = Number(vbspSecTotal.toFixed(1));
+    if (!sealed) {
+      throw new Error(`VBSP still leaked after ${MAX_LEAK_HEAL_ITERS} bounded self-heal iterations (steps=${JSON.stringify(leakSelfHeal.steps)}):\n${lastVbspStdout.slice(-1500)}`);
     }
     const s2 = runStage(path.join(binDir, "vvis.exe"), ["-game", compileDir, rawBsp], "vvis");
     timings.vvis = s2.sec;
@@ -124,6 +236,7 @@ function main() {
     map: args.mapName,
     onlyents: args.onlyents,
     prepareActions: prep.actions,
+    leakSelfHeal,
     timings: { ...timings, totalSec: Number(((Date.now() - tAll) / 1000).toFixed(1)) },
     lighting: audit.lighting,
     entities: audit.entities,

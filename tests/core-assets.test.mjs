@@ -5,6 +5,7 @@ import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {inflateSync} from "node:zlib";
 import {VmfError} from "../src/vmf-lossless.mjs";
+import {resolveGameSubpath} from "../src/steam-paths.mjs";
 import {
   ASSETS_SCHEMA, AssetRegistry, CANONICAL_MODEL_ORIENTATIONS, CLEAN_THRESHOLDS,
   CURATED_PALETTES, createAssetRegistry, decodeVtfTopMip, describeAssetsModule,
@@ -23,8 +24,8 @@ process.on("exit", () => {
   for (const dir of scratchRoots) rmSync(dir, {recursive: true, force: true});
 });
 
-const CSS = "E:/SteamLibrary/steamapps/common/Counter-Strike Source/cstrike/cstrike_pak_dir.vpk";
-const HL2M = "E:/SteamLibrary/steamapps/common/Counter-Strike Source/hl2/hl2_misc_dir.vpk";
+const CSS = resolveGameSubpath("Counter-Strike Source", "cstrike/cstrike_pak_dir.vpk");
+const HL2M = resolveGameSubpath("Counter-Strike Source", "hl2/hl2_misc_dir.vpk");
 const contentSkip = existsSync(CSS) ? false : "No installed Counter-Strike: Source VPK is shared with this checkout";
 const registry = new AssetRegistry();
 
