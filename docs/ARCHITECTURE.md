@@ -11,6 +11,9 @@ bin/
 src/
   index.mjs               # Public ESM SDK entry
   steam-paths.mjs         # Cross-drive Steam & libraryfolders.vdf auto-discovery
+  formats/                # Authoritative single-source-of-truth binary/text codecs (leaf DAG, zero internal deps)
+    lzma.mjs              # Valve Source 1 LZMA stream decoder (python/7z/xz fallback)
+    vtf.mjs               # VTF 7.0..7.5 header/range parser, cubemap-safe 7.5->7.4 downgrade, pixel alpha proof
   app/
     game-config.mjs       # Steam / GMod / CS:S / HL2 / VPK / FGD / compiler discovery
     hammer-session.mjs    # Session state, checkpoints, atomic batch rollback
@@ -27,6 +30,14 @@ src/
     compiler.mjs          # vbsp/vvis/vrad presets, baseline BSP conservation & cubemaps
     viewport.mjs          # 2D orthographic PNG renderer & 3D multi-view renderer bridge
 ```
+
+## Directory Modularity & Incremental Extraction Standard
+
+To keep module boundaries focused for both human engineers and hierarchical AI context databases (directory-level L0/L1/L2 progressive disclosure):
+1. **Single Source of Truth in `src/formats/`**: Every binary/text engine format (`vtf`, `lzma`, and incrementally `vmt`, `bsp`, `vmf`, `mdl`, `vpk`, `audio`) owns exactly one leaf module with zero internal dependencies. Downstream porting passes and CLI scripts import from `src/formats/*` instead of duplicating header offsets or regexes.
+2. **Incremental Boy-Scout Extraction (No Big-Bang Rewrites)**: Legacy flat files in `src/` (such as `source-porting-extensions.mjs`) are extracted domain-by-domain into `src/formats/` or `src/porting/` whenever touched, leaving thin compatibility re-exports behind so existing SDK imports and tests never break.
+3. **Unidirectional Dependency DAG**: `src/formats/` <- `src/core/` & `src/porting/` <- `src/app/` & `scripts/`. Circular imports are forbidden.
+4. **Tests Guard Eternal Physical Invariants**: Automated unit tests enforce binary format correctness, lossless round-trips, and zero-privacy/genericization boundaries; evolving engineering experience and workflow rules live in external memory/rules rather than brittle custom lint blacklists.
 
 ## Core Design Choices
 

@@ -34,7 +34,7 @@ import {dirname, join, resolve} from "node:path";
 import {inflateRawSync} from "node:zlib";
 import {VmfError} from "./vmf-lossless.mjs";
 import {displacementBaseSolid,displacementDispinfoLines,readBspDisplacements} from "./source-bsp-displacement-restore.mjs";
-import {decompressSourceLzma} from "./source-porting-extensions.mjs";
+import {decompressSourceLzma} from "./formats/lzma.mjs";
 
 export const SOURCE1_BSP_DECOMPILE_SCHEMA="source1-bsp-decompile-v1";
 

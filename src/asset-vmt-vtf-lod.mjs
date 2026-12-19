@@ -24,7 +24,7 @@ import {
   dxtLevelBytes,
   getVtfImageDataRange,
   isVtf75IncompatibleForGmod,
-} from "./source-porting-extensions.mjs";
+} from "./formats/vtf.mjs";
 import { parseVmf } from "./vmf-lossless.mjs";
 
 export const ASSET_OPTIMIZER_SCHEMA = "source1-gma-asset-optimizer-v1";

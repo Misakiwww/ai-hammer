@@ -11,7 +11,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssetSource, resolveSourceAsset, vmtTextureReferences } from "../src/source-asset-resolve.mjs";
-import { isVtf75IncompatibleForGmod } from "../src/source-porting-extensions.mjs";
+import { isVtf75IncompatibleForGmod } from "../src/formats/vtf.mjs";
 import { discoverSteamLibraries, resolveCsgoLegacyDir, resolveSteamCommonRoot } from "../src/steam-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
