@@ -2055,17 +2055,160 @@ export function mergeStaticFuncIllusionaries(vmfText, { cellSize = 1024 } = {}) 
 }
 
 /**
- * Upgrade hard-edge cutout VMTs (foliage, grass, iron fences, pixel glass) from
- * expensive `$translucent 1` (disables Early-Z + forces per-frame CPU sorting)
- * to `$alphatest 1` + `$alphatestreference 0.5`.
+ * Analyze the real pixel alpha channel of a Source VTF texture (highest mip).
+ * Supports RGBA8888 (0), ABGR8888 (1), RGB888 (2), BGR888 (3), BGRA8888 (12),
+ * DXT1 (13), DXT3 (14), DXT5 (15), BGRX8888 (16), and DXT1_ONEBITALPHA (20).
+ *
+ * Mathematical lossless criterion for `$translucent 1` -> `$alphatest 1`:
+ *   The texture must contain genuine transparent cutout pixels (`alpha <= 15`)
+ *   AND almost no intermediate semi-transparent pixels (`15 < alpha < 240`,
+ *   default threshold `midAlphaRatio <= 0.02` to tolerate minor DXT5 edge antialiasing).
  */
-export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {}) {
+export function analyzeVtfAlphaDistribution(vtfBuffer, { maxMidAlphaRatio = 0.02 } = {}) {
+  const buf = Buffer.isBuffer(vtfBuffer) ? vtfBuffer : Buffer.from(vtfBuffer);
+  if (buf.length < 64 || buf.toString("ascii", 0, 4) !== "VTF\0") {
+    return { ok: false, reason: "invalid_vtf_header", isBinaryCutout: false };
+  }
+  const width = buf.readUInt16LE(16);
+  const height = buf.readUInt16LE(18);
+  const frames = buf.readUInt16LE(24) || 1;
+  const format = buf.readInt32LE(52);
+  if (width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+    return { ok: false, reason: "invalid_dimensions", isBinaryCutout: false };
+  }
+  if (frames > 1) {
+    return { ok: false, reason: "animated_vtf", width, height, frames, format, isBinaryCutout: false };
+  }
+  const total = width * height;
+  // Formats with no alpha channel are opaque -> never cutout candidates
+  if (format === 2 || format === 3 || format === 16) {
+    return {
+      ok: true, width, height, format, total,
+      transparent: 0, midAlpha: 0, opaque: total,
+      transparentRatio: 0, midAlphaRatio: 0, isBinaryCutout: false,
+    };
+  }
+
+  let mipBytes = -1;
+  if (format === 0 || format === 1 || format === 12) mipBytes = total * 4;
+  else if (format === 13 || format === 20) mipBytes = Math.max(1, Math.ceil(width / 4)) * Math.max(1, Math.ceil(height / 4)) * 8;
+  else if (format === 14 || format === 15) mipBytes = Math.max(1, Math.ceil(width / 4)) * Math.max(1, Math.ceil(height / 4)) * 16;
+  else return { ok: false, reason: `unsupported_format_${format}`, width, height, format, isBinaryCutout: false };
+
+  if (buf.length < 64 + mipBytes) {
+    return { ok: false, reason: "truncated_vtf", width, height, format, isBinaryCutout: false };
+  }
+  const start = buf.length - mipBytes;
+  let transparent = 0;
+  let midAlpha = 0;
+  let opaque = 0;
+  const tally = (a) => {
+    if (a <= 15) transparent++;
+    else if (a >= 240) opaque++;
+    else midAlpha++;
+  };
+
+  if (format === 0 || format === 12) {
+    for (let i = 0; i < total; i++) tally(buf[start + i * 4 + 3]);
+  } else if (format === 1) {
+    for (let i = 0; i < total; i++) tally(buf[start + i * 4]);
+  } else if (format === 13 || format === 20) {
+    const bw = Math.max(1, Math.ceil(width / 4));
+    const bh = Math.max(1, Math.ceil(height / 4));
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        const bo = start + (by * bw + bx) * 8;
+        const c0 = buf.readUInt16LE(bo);
+        const c1 = buf.readUInt16LE(bo + 2);
+        const idx = buf.readUInt32LE(bo + 4);
+        const hasPunchThrough = (c0 <= c1);
+        for (let py = 0; py < 4; py++) {
+          for (let px = 0; px < 4; px++) {
+            if (bx * 4 + px >= width || by * 4 + py >= height) continue;
+            const ci = (idx >> ((py * 4 + px) * 2)) & 3;
+            tally(hasPunchThrough && ci === 3 ? 0 : 255);
+          }
+        }
+      }
+    }
+  } else if (format === 14) {
+    const bw = Math.max(1, Math.ceil(width / 4));
+    const bh = Math.max(1, Math.ceil(height / 4));
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        const bo = start + (by * bw + bx) * 16;
+        for (let py = 0; py < 4; py++) {
+          const rowWord = buf.readUInt16LE(bo + py * 2);
+          for (let px = 0; px < 4; px++) {
+            if (bx * 4 + px >= width || by * 4 + py >= height) continue;
+            const nibble = (rowWord >> (px * 4)) & 0xf;
+            tally(nibble * 17);
+          }
+        }
+      }
+    }
+  } else if (format === 15) {
+    const bw = Math.max(1, Math.ceil(width / 4));
+    const bh = Math.max(1, Math.ceil(height / 4));
+    for (let by = 0; by < bh; by++) {
+      for (let bx = 0; bx < bw; bx++) {
+        const bo = start + (by * bw + bx) * 16;
+        const a0 = buf[bo];
+        const a1 = buf[bo + 1];
+        const pal = [a0, a1, 0, 0, 0, 0, 0, 0];
+        if (a0 > a1) {
+          for (let k = 1; k <= 6; k++) pal[k + 1] = Math.round(((7 - k) * a0 + k * a1) / 7);
+        } else {
+          for (let k = 1; k <= 4; k++) pal[k + 1] = Math.round(((5 - k) * a0 + k * a1) / 5);
+          pal[6] = 0;
+          pal[7] = 255;
+        }
+        let bits = 0n;
+        for (let k = 0; k < 6; k++) bits |= BigInt(buf[bo + 2 + k]) << BigInt(k * 8);
+        for (let py = 0; py < 4; py++) {
+          for (let px = 0; px < 4; px++) {
+            if (bx * 4 + px >= width || by * 4 + py >= height) continue;
+            const p = py * 4 + px;
+            tally(pal[Number((bits >> BigInt(p * 3)) & 7n)]);
+          }
+        }
+      }
+    }
+  }
+
+  const transparentRatio = total > 0 ? transparent / total : 0;
+  const midAlphaRatio = total > 0 ? midAlpha / total : 0;
+  const isBinaryCutout = transparent > 0 && midAlphaRatio <= maxMidAlphaRatio;
+  return {
+    ok: true, width, height, format, total,
+    transparent, midAlpha, opaque,
+    transparentRatio, midAlphaRatio, isBinaryCutout,
+  };
+}
+
+/**
+ * Upgrade hard-edge cutout VMTs from expensive `$translucent 1` (disables Early-Z
+ * + forces per-frame CPU sorting) to `$alphatest 1` + `$alphatestreference 0.5`.
+ *
+ * Uses **real VTF binary pixel alpha-histogram proof** instead of filename regex
+ * guesswork: a VMT is upgraded if and only if its resolved `.vtf` texture exists,
+ * decodes cleanly, contains cutout holes (`transparent > 0`), and has negligible
+ * intermediate semi-transparent pixels (`midAlphaRatio <= maxMidAlphaRatio`).
+ * Semi-transparent glass, windows, holograms, and decals are mathematically protected
+ * regardless of filename.
+ */
+export function upgradeCutoutVmtsToAlphaTest(
+  assetsDir,
+  { dryRun = false, maxMidAlphaRatio = 0.02 } = {},
+) {
   const matsRoot = join(assetsDir, "materials");
-  if (!existsSync(matsRoot)) return { scanned: 0, upgraded: 0, files: [] };
-  // Never convert semi-transparent glass to binary $alphatest (turns alpha>=0.5 glass into opaque solid sheets)
-  const CUTOUT_NAME_RE = /(grass|foliage|leaf|leaves|vine|bush|fern|tree|branch|fence|grate|chainlink|cage|railing|ladder)/i;
+  if (!existsSync(matsRoot)) {
+    return { scanned: 0, upgraded: 0, skippedTranslucent: 0, skippedNoVtf: 0, files: [] };
+  }
   const upgradedFiles = [];
   let scanned = 0;
+  let skippedTranslucent = 0;
+  let skippedNoVtf = 0;
 
   function walk(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -2075,15 +2218,37 @@ export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {})
       } else if (entry.name.toLowerCase().endsWith(".vmt")) {
         scanned++;
         const rel = relative(assetsDir, abs).replaceAll("\\", "/");
-        if (!CUTOUT_NAME_RE.test(rel)) continue;
         const raw = readFileSync(abs, "utf8");
-        if (!/^\s*"?(LightmappedGeneric|VertexLitGeneric)"?/im.test(raw)) continue;
-        if (/%compilewater|\$additive|\$alpha\b|Water|Refract|\$surfaceprop"?\s+"?glass\b/i.test(raw)) continue;
-        if (!/"\$translucent"\s+"?1"?/i.test(raw)) continue;
-        if (/"\$alphatest"\s+"?1"?/i.test(raw)) continue;
+        const stripped = raw.replace(/\/\/[^\r\n]*/g, "");
+        if (!/^\s*"?(LightmappedGeneric|VertexLitGeneric)"?/im.test(stripped)) continue;
+        if (/%compilewater|\$additive|\$alpha\b|\$decal\b|\bWater\b|\bRefract\b/i.test(stripped)) continue;
+        if (!/"?\$translucent"?\s+"?1"?/i.test(stripped)) continue;
+        if (/"?\$alphatest"?\s+"?1"?/i.test(stripped)) continue;
+
+        const baseMatch = stripped.match(/"?\$basetexture"?\s+"?([^"\s}]+)"?/i);
+        if (!baseMatch) {
+          skippedNoVtf++;
+          continue;
+        }
+        const texRel = baseMatch[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/\.vtf$/i, "");
+        const vtfPath = join(matsRoot, `${texRel}.vtf`);
+        if (!existsSync(vtfPath)) {
+          skippedNoVtf++;
+          continue;
+        }
+
+        const analysis = analyzeVtfAlphaDistribution(readFileSync(vtfPath), { maxMidAlphaRatio });
+        if (!analysis.ok) {
+          skippedNoVtf++;
+          continue;
+        }
+        if (!analysis.isBinaryCutout) {
+          skippedTranslucent++;
+          continue;
+        }
 
         const next = raw.replace(
-          /"\$translucent"\s+"?1"?/i,
+          /("?\$translucent"?\s+"?1"?)/i,
           '"$alphatest" "1"\n\t"$alphatestreference" "0.5"',
         );
         if (next !== raw) {
@@ -2094,5 +2259,11 @@ export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {})
     }
   }
   walk(matsRoot);
-  return { scanned, upgraded: upgradedFiles.length, files: upgradedFiles };
+  return {
+    scanned,
+    upgraded: upgradedFiles.length,
+    skippedTranslucent,
+    skippedNoVtf,
+    files: upgradedFiles,
+  };
 }

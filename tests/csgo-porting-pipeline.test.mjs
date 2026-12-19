@@ -1431,27 +1431,75 @@ test("Hardening: brace-balanced skybox clip fix, scoped $envmap dedup, and onDis
   }
 });
 
-test("upgradeCutoutVmtsToAlphaTest preserves semi-transparent glass while upgrading foliage/fence cutouts", async () => {
-  const { upgradeCutoutVmtsToAlphaTest } = await import("../src/source-porting-extensions.mjs");
-  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-cutout-glass-"));
+test("upgradeCutoutVmtsToAlphaTest uses real VTF pixel alpha histogram (upgrades binary cutout even if named glass, protects semi-transparent even if named fence, fail-closed without VTF)", async () => {
+  const { upgradeCutoutVmtsToAlphaTest, analyzeVtfAlphaDistribution } = await import("../src/source-porting-extensions.mjs");
+  const { resolveDecompiledToolTexture } = await import("../src/source-bsp-decompile.mjs");
+
+  // Helper: build minimal valid VTF 7.2 RGBA8888 (format=0) 4x4 buffer with given 16 alpha values
+  function makeRgbaVtf(alphas) {
+    const hdr = Buffer.alloc(64);
+    hdr.write("VTF\0", 0, "ascii");
+    hdr.writeUInt32LE(7, 4);
+    hdr.writeUInt32LE(2, 8);
+    hdr.writeUInt32LE(64, 12);
+    hdr.writeUInt16LE(4, 16);
+    hdr.writeUInt16LE(4, 18);
+    hdr.writeUInt16LE(1, 24); // frames
+    hdr.writeInt32LE(0, 52);  // RGBA8888
+    hdr.writeUInt8(1, 56);    // mipCount
+    const px = Buffer.alloc(16 * 4);
+    for (let i = 0; i < 16; i++) {
+      px[i * 4 + 0] = 200;
+      px[i * 4 + 1] = 200;
+      px[i * 4 + 2] = 200;
+      px[i * 4 + 3] = alphas[i];
+    }
+    return Buffer.concat([hdr, px]);
+  }
+
+  const binaryCutoutVtf = makeRgbaVtf([0, 0, 0, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0]);
+  const translucentVtf = makeRgbaVtf(new Array(16).fill(128));
+  assert.equal(analyzeVtfAlphaDistribution(binaryCutoutVtf).isBinaryCutout, true);
+  assert.equal(analyzeVtfAlphaDistribution(translucentVtf).isBinaryCutout, false);
+
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-cutout-pixel-"));
   try {
     mkdirSync(join(dir, "materials", "glass"), { recursive: true });
     mkdirSync(join(dir, "materials", "props"), { recursive: true });
-    writeFileSync(
-      join(dir, "materials", "glass", "combineglass001a.vmt"),
-      '"LightmappedGeneric"\n{\n\t"$basetexture" "glass/combineglass001a"\n\t"$surfaceprop" "glass"\n\t"$translucent" "1"\n}\n',
-      "utf8"
-    );
-    writeFileSync(
-      join(dir, "materials", "props", "fence_chainlink.vmt"),
-      '"LightmappedGeneric"\n{\n\t"$basetexture" "props/fence_chainlink"\n\t"$translucent" "1"\n}\n',
-      "utf8"
-    );
+    // 1. Pixel-cutout glass (like Minecraft glass): 0/255 alpha -> safe lossless $alphatest 1
+    writeFileSync(join(dir, "materials", "glass", "pixel_glass.vmt"), '"LightmappedGeneric"\n{\n\t"$basetexture" "glass/pixel_glass"\n\t"$translucent" "1"\n}\n', "utf8");
+    writeFileSync(join(dir, "materials", "glass", "pixel_glass.vtf"), binaryCutoutVtf);
+    // 2. Semi-transparent tinted glass: alpha=128 -> MUST preserve $translucent 1
+    writeFileSync(join(dir, "materials", "glass", "combineglass001a.vmt"), '"LightmappedGeneric"\n{\n\t"$basetexture" "glass/combineglass001a"\n\t"$translucent" "1"\n}\n', "utf8");
+    writeFileSync(join(dir, "materials", "glass", "combineglass001a.vtf"), translucentVtf);
+    // 3. Semi-transparent texture named "fence_glow": alpha=128 -> MUST preserve $translucent 1 (no regex mistake!)
+    writeFileSync(join(dir, "materials", "props", "fence_glow.vmt"), '"LightmappedGeneric"\n{\n\t"$basetexture" "props/fence_glow"\n\t"$translucent" "1"\n}\n', "utf8");
+    writeFileSync(join(dir, "materials", "props", "fence_glow.vtf"), translucentVtf);
+    // 4. VMT without local VTF -> fail-closed, MUST NOT guess
+    writeFileSync(join(dir, "materials", "props", "fence_missing_vtf.vmt"), '"LightmappedGeneric"\n{\n\t"$basetexture" "props/fence_missing_vtf"\n\t"$translucent" "1"\n}\n', "utf8");
+
     const res = upgradeCutoutVmtsToAlphaTest(dir, { dryRun: false });
     assert.equal(res.upgraded, 1);
+    assert.equal(res.skippedTranslucent, 2);
+    assert.equal(res.skippedNoVtf, 1);
+    assert.ok(readFileSync(join(dir, "materials/glass/pixel_glass.vmt"), "utf8").includes('"$alphatest" "1"'));
     assert.ok(readFileSync(join(dir, "materials/glass/combineglass001a.vmt"), "utf8").includes('"$translucent" "1"'));
-    assert.ok(readFileSync(join(dir, "materials/props/fence_chainlink.vmt"), "utf8").includes('"$alphatest" "1"'));
+    assert.ok(readFileSync(join(dir, "materials/props/fence_glow.vmt"), "utf8").includes('"$translucent" "1"'));
+    assert.ok(readFileSync(join(dir, "materials/props/fence_missing_vtf.vmt"), "utf8").includes('"$translucent" "1"'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+
+  // Declarative BSPSource-aligned tool texture table verification
+  assert.equal(resolveDecompiledToolTexture(0x30000008, 0, "TOOLS/TOOLSPLAYERCLIP", true), "TOOLS/TOOLSINVISIBLELADDER");
+  assert.equal(resolveDecompiledToolTexture(0x30000008, 0, "TOOLS/TOOLSGRENADECLIP", true), "TOOLS/TOOLSINVISIBLELADDER");
+  assert.equal(resolveDecompiledToolTexture(0x8000, 0, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSAREAPORTAL");
+  assert.equal(resolveDecompiledToolTexture(0x30000, 0, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSCLIP");
+  assert.equal(resolveDecompiledToolTexture(0x10000, 0, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSPLAYERCLIP");
+  assert.equal(resolveDecompiledToolTexture(0x20000, 0, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSNPCCLIP");
+  assert.equal(resolveDecompiledToolTexture(0x40, 0, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSBLOCK_LOS");
+  assert.equal(resolveDecompiledToolTexture(0x1, 0x0004, "TOOLS/TOOLSNODRAW", false), "TOOLS/TOOLSSKYBOX");
+  assert.equal(resolveDecompiledToolTexture(0x1, 0x0002, "TOOLS/TOOLSNODRAW", false), "TOOLS/TOOLSSKYBOX2D");
+  assert.equal(resolveDecompiledToolTexture(0x1, 0x0100, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSHINT");
+  assert.equal(resolveDecompiledToolTexture(0x30000008, 0, "", false), "TOOLS/TOOLSNODRAW");
 });

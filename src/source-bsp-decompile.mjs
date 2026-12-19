@@ -58,10 +58,80 @@ const MAX_BRUSHES=65536;
 const SPRP_ID=0x73707270;
 const E=0.0001;
 const CONTENTS_SOLID=0x1, CONTENTS_WINDOW=0x2, CONTENTS_GRATE=0x8, CONTENTS_SLIME=0x10;
-const CONTENTS_WATER=0x20, CONTENTS_AREAPORTAL=0x8000, CONTENTS_PLAYERCLIP=0x10000;
+const CONTENTS_WATER=0x20, CONTENTS_BLOCKLOS=0x40, CONTENTS_OPAQUE=0x80;
+const CONTENTS_AREAPORTAL=0x8000, CONTENTS_PLAYERCLIP=0x10000;
 const CONTENTS_MONSTERCLIP=0x20000, CONTENTS_ORIGIN=0x1000000, CONTENTS_DETAIL=0x8000000;
 const CONTENTS_TRANSLUCENT=0x10000000, CONTENTS_LADDER=0x20000000;
-const VALID_WORLD_CONTENTS=CONTENTS_SOLID|CONTENTS_WINDOW|CONTENTS_GRATE|CONTENTS_SLIME|CONTENTS_WATER|CONTENTS_AREAPORTAL|CONTENTS_PLAYERCLIP|CONTENTS_MONSTERCLIP|CONTENTS_TRANSLUCENT|CONTENTS_LADDER;
+const SURF_SKY2D=0x0002, SURF_SKY=0x0004, SURF_NODRAW=0x0080, SURF_HINT=0x0100, SURF_SKIP=0x0200;
+const VALID_WORLD_CONTENTS=CONTENTS_SOLID|CONTENTS_WINDOW|CONTENTS_GRATE|CONTENTS_SLIME|CONTENTS_WATER|CONTENTS_BLOCKLOS|CONTENTS_OPAQUE|CONTENTS_AREAPORTAL|CONTENTS_PLAYERCLIP|CONTENTS_MONSTERCLIP|CONTENTS_TRANSLUCENT|CONTENTS_LADDER;
+
+/**
+ * Declarative Source 1 / CS:GO tool-texture restoration table aligned with
+ * BSPSource's ToolTextureMatcher (BrushFlag + SurfaceFlag semantics).
+ * Every pure-invisible brush side is resolved from its compiled physical
+ * contents & surface flags rather than relying on fragile shared clip texinfo names.
+ */
+export const SOURCE1_INVISIBLE_TOOL_TEXTURES=Object.freeze(new Set([
+ "TOOLS/TOOLSNODRAW",
+ "TOOLS/TOOLSPLAYERCLIP",
+ "TOOLS/TOOLSCLIP",
+ "TOOLS/TOOLSGRENADECLIP",
+ "TOOLS/TOOLSNPCCLIP",
+ "TOOLS/TOOLSINVISIBLE",
+ "TOOLS/TOOLSINVISIBLELADDER",
+ "TOOLS/TOOLSAREAPORTAL",
+ "TOOLS/TOOLSBLOCKLIGHT",
+ "TOOLS/TOOLSBLOCKBULLETS",
+ "TOOLS/TOOLSBLOCK_LOS",
+ "TOOLS/TOOLSOCCLUDER",
+ "TOOLS/TOOLSDRONECLIP",
+ "TOOLS/TOOLSHINT",
+ "TOOLS/TOOLSSKIP",
+]));
+
+export const SOURCE1_TOOL_TEXTURE_RULES=Object.freeze([
+ { id:"areaportal", material:"TOOLS/TOOLSAREAPORTAL", reqContents:CONTENTS_AREAPORTAL, forbidContents:0, overrideAnyInvisible:true },
+ { id:"ladder", material:"TOOLS/TOOLSINVISIBLELADDER", reqContents:CONTENTS_LADDER, forbidContents:0, overrideAnyInvisible:true },
+ { id:"clip_both", material:"TOOLS/TOOLSCLIP", reqContents:CONTENTS_PLAYERCLIP|CONTENTS_MONSTERCLIP, forbidContents:0, overrideAnyInvisible:false },
+ { id:"playerclip", material:"TOOLS/TOOLSPLAYERCLIP", reqContents:CONTENTS_PLAYERCLIP, forbidContents:CONTENTS_MONSTERCLIP, overrideAnyInvisible:false },
+ { id:"npcclip", material:"TOOLS/TOOLSNPCCLIP", reqContents:CONTENTS_MONSTERCLIP, forbidContents:CONTENTS_PLAYERCLIP, overrideAnyInvisible:false },
+ { id:"block_los", material:"TOOLS/TOOLSBLOCK_LOS", reqContents:CONTENTS_BLOCKLOS, forbidContents:CONTENTS_SOLID, overrideAnyInvisible:false },
+ { id:"blocklight", material:"TOOLS/TOOLSBLOCKLIGHT", reqContents:CONTENTS_OPAQUE, forbidContents:CONTENTS_SOLID|CONTENTS_TRANSLUCENT, overrideAnyInvisible:false },
+ { id:"detail_solid_clip", material:"TOOLS/TOOLSPLAYERCLIP", reqContents:CONTENTS_DETAIL|CONTENTS_SOLID, forbidContents:0, overrideAnyInvisible:false },
+]);
+
+/**
+ * Resolve the canonical Source 1 tool texture for a decompiled brushside from
+ * compiled `(brushContents, surfFlags, resolvedName, allInvisible)`.
+ */
+export function resolveDecompiledToolTexture(brushContents,surfFlags,resolvedName,allInvisible=false){
+ const raw=typeof resolvedName==="string"?resolvedName:"";
+ const upper=raw.toUpperCase();
+
+ // Per-side SURF_* restoration for missing/nodraw faces (works on both sky walls & hint/skip)
+ if(!raw||upper==="TOOLS/TOOLSNODRAW"){
+  if(surfFlags&SURF_SKY2D)return "TOOLS/TOOLSSKYBOX2D";
+  if(surfFlags&SURF_SKY)return "TOOLS/TOOLSSKYBOX";
+ }
+ if(allInvisible&&(!raw||SOURCE1_INVISIBLE_TOOL_TEXTURES.has(upper))){
+  if(surfFlags&SURF_HINT)return "TOOLS/TOOLSHINT";
+  if(surfFlags&SURF_SKIP)return "TOOLS/TOOLSSKIP";
+ }
+
+ // Only apply brush-level invisible tool rules when the entire brush is invisible;
+ // mixed visible+clip brushes (e.g. CS:GO func_physbox/func_rotating vehicle hulls)
+ // keep TOOLS/TOOLSNODRAW on hidden backsides so VBSP never strips visible faces.
+ if(!allInvisible)return raw||DEFAULT_MATERIAL;
+
+ for(const rule of SOURCE1_TOOL_TEXTURE_RULES){
+  if((brushContents&rule.reqContents)!==rule.reqContents)continue;
+  if(rule.forbidContents&&((brushContents&rule.forbidContents)!==0))continue;
+  if(!raw||upper==="TOOLS/TOOLSNODRAW")return rule.material;
+  if(rule.overrideAnyInvisible&&SOURCE1_INVISIBLE_TOOL_TEXTURES.has(upper))return rule.material;
+  return raw;
+ }
+ return raw||DEFAULT_MATERIAL;
+}
 /**
  * Strip VBSP-generated env_cubemap patch wrapper from a BSP texdata material name:
  *   `maps/<mapname>/<base_material>_<x>_<y>_<z>` -> `<base_material>`
@@ -624,67 +694,20 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
      `could be restored (${displacementSummary.failedFaces} failed); nothing in this VMF `+
      "stands for them and no dispinfo block is written"});
  }
- const INVISIBLE_TOOL_TEXTURES=new Set([
-  "TOOLS/TOOLSNODRAW",
-  "TOOLS/TOOLSPLAYERCLIP",
-  "TOOLS/TOOLSCLIP",
-  "TOOLS/TOOLSGRENADECLIP",
-  "TOOLS/TOOLSNPCCLIP",
-  "TOOLS/TOOLSINVISIBLE",
-  "TOOLS/TOOLSINVISIBLELADDER",
-  "TOOLS/TOOLSAREAPORTAL",
-  "TOOLS/TOOLSBLOCKLIGHT",
-  "TOOLS/TOOLSBLOCKBULLETS",
-  "TOOLS/TOOLSBLOCK_LOS",
-  "TOOLS/TOOLSOCCLUDER",
-  "TOOLS/TOOLSDRONECLIP",
- ]);
-
- const fallbackMaterialForContents=(contents,allInvisible=false)=>{
-  if(allInvisible){
-   if(contents&CONTENTS_AREAPORTAL)return "TOOLS/TOOLSAREAPORTAL";
-   if(contents&CONTENTS_LADDER)return "TOOLS/TOOLSINVISIBLELADDER";
-   // Only map playerclip/monsterclip when the entire brush is invisible (no visible textured faces).
-   // Mixed visible+clip brushes (e.g. CS:GO func_physbox/func_rotating vehicle hulls carrying
-   // CONTENTS_PLAYERCLIP alongside visible metal faces) must keep TOOLS/TOOLSNODRAW on hidden
-   // backsides; otherwise VBSP strips the entire solid's visible geometry!
-   if((contents&CONTENTS_PLAYERCLIP)&&!(contents&CONTENTS_MONSTERCLIP))return "TOOLS/TOOLSPLAYERCLIP";
-   if(contents&CONTENTS_MONSTERCLIP)return "TOOLS/TOOLSCLIP";
-   // Invisible solid collision brushes (e.g. smooth clip walls wrapped around detailed
-   // fences/railings) carry texinfo=-1 or all-nodraw in BSP. Both TOOLS/TOOLSNODRAW and
-   // TOOLS/TOOLSINVISIBLE compile as CONTENTS_SOLID and block VRAD light rays (turning
-   // embedded fence bars pitch black). TOOLS/TOOLSPLAYERCLIP preserves smooth player
-   // collision around fences while being 100% transparent to VRAD light rays!
-   if((contents&CONTENTS_DETAIL)&&(contents&CONTENTS_SOLID))return "TOOLS/TOOLSPLAYERCLIP";
-  }
-  return DEFAULT_MATERIAL;
- };
-
- const materialOf=(sideIndex,origin=null,fallbackMat=DEFAULT_MATERIAL,allInvisible=false)=>{
+ const materialOf=(sideIndex,origin=null,brushContents=0,allInvisible=false)=>{
   const side=brushSides[sideIndex];
   if(!side)throw new VmfError("BSP_DECOMPILE_BRUSH_SIDE","Brush side index out of range");
-  if(side.texinfo<0)return {material:fallbackMat,uaxis:"[1 0 0 0] 1",vaxis:"[0 -1 0 0] 1",lightmapScale:16};
+  if(side.texinfo<0){
+   const mat=resolveDecompiledToolTexture(brushContents,0,"",allInvisible);
+   return {material:mat,uaxis:"[1 0 0 0] 1",vaxis:"[0 -1 0 0] 1",lightmapScale:16};
+  }
   const info=texinfo[side.texinfo];
   if(!info)throw new VmfError("BSP_DECOMPILE_TEXINFO","Brush side names a missing texinfo record");
   const data=texdata[info.texdata];
   const rawName=data?strings[data.nameStringTableID]:null;
   const name=rawName?stripBspCubemapPatchMaterial(rawName):null;
-  const resolved=name||fallbackMat;
-  const upper=resolved.toUpperCase();
-  // Aligned with BSPSource ToolTextureMatcher (clip texinfo sharing quirk):
-  // In CS:GO BSP v21, pure invisible CONTENTS_LADDER / CONTENTS_AREAPORTAL brushes commonly
-  // share a clip/nodraw texinfo (TOOLS/TOOLSNODRAW, TOOLS/TOOLSPLAYERCLIP, TOOLS/TOOLSGRENADECLIP,
-  // TOOLS/TOOLSCLIP, TOOLS/TOOLSINVISIBLE). Restore them by BrushFlag rather than trusting the
-  // shared texinfo name, otherwise ladders silently degrade into unclimbable clip/nodraw walls!
-  if(allInvisible&&fallbackMat!==DEFAULT_MATERIAL){
-   if((fallbackMat==="TOOLS/TOOLSINVISIBLELADDER"||fallbackMat==="TOOLS/TOOLSAREAPORTAL")&&INVISIBLE_TOOL_TEXTURES.has(upper)){
-    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
-   }
-   if(upper==="TOOLS/TOOLSNODRAW"){
-    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
-   }
-  }
-  return {material:resolved,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
+  const mat=resolveDecompiledToolTexture(brushContents,info.flags||0,name||"",allInvisible);
+  return {material:mat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
  };
 
  const brushesOfModel=headnode=>{
@@ -748,16 +771,15 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
    const info=texinfo[s.texinfo];
    const data=info?texdata[info.texdata]:null;
    const nm=(data?strings[data.nameStringTableID]:"")||"";
-   return !nm||INVISIBLE_TOOL_TEXTURES.has(nm.toUpperCase());
+   return !nm||SOURCE1_INVISIBLE_TOOL_TEXTURES.has(nm.toUpperCase());
   });
-  const fallbackMat=fallbackMaterialForContents(brush.contents,allInvisible);
   const solidId=allocate();
   sink.push("\tsolid");
   sink.push("\t{");
   sink.push(`\t\t"id" "${solidId}"`);
   for(const face of activeFaces){
    const [a,b,c]=facePlanePoints(face,solid.centroid);
-   const {material,uaxis,vaxis,lightmapScale}=materialOf(sides[face.index].sideIndex,origin,fallbackMat,allInvisible);
+   const {material,uaxis,vaxis,lightmapScale}=materialOf(sides[face.index].sideIndex,origin,brush.contents,allInvisible);
    sink.push("\t\tside");
    sink.push("\t\t{");
    sink.push(`\t\t\t"id" "${allocate()}"`);
