@@ -119,7 +119,8 @@ function downgradeAllVmtsInDir(assetsDir, availableResolver = null) {
         let didChange = dg.changed;
         if (didChange) text = dg.vmtText;
         if (availableResolver) {
-          const next = text.replace(/^([ \t]*"?\$(?:bumpmap2?|normalmap)"?\s+"?([^"\s}]+)"?[^\r\n]*\r?\n?)/gim, (full, _line, val) => {
+          const next = text.replace(/^([ \t]*"?\$(?:bumpmap2?|normalmap)"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))[^\r\n]*\r?\n?)/gim, (full, _line, qVal, uVal) => {
+            const val = (qVal ?? uVal ?? "").trim();
             const norm = val.replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vtf$/i, "").toLowerCase();
             const rel = `materials/${norm}.vtf`;
             if (!fs.existsSync(path.join(assetsDir, rel)) && !availableResolver.has(rel)) {

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +41,7 @@ import {
 } from "../src/source-porting-extensions.mjs";
 import { HammerSession } from "../src/app/hammer-session.mjs";
 import { AI_COMMANDS } from "../src/app/ai-commands.mjs";
+import { decompressBspBuffer, decompressZipLzmaEntry } from "../src/formats/lzma.mjs";
 import { VmfError } from "../src/vmf-lossless.mjs";
 import { analyzeMapMechanisms, discoverMinigameComponents, generateArchetypeE2eScenarios, generateGmodLuaBridge, generateGmodMinigameProbeLua } from "../src/source-minigame-engine.mjs";
 import { discoverArtifactsAndAnchors, generateRuntimeMapConfigLua } from "../src/source-artifact-runtime.mjs";
@@ -943,6 +945,113 @@ test("discoverMinigameComponents groups anonymous buttons and cuts global bus no
   assert.equal(spin.counts.hurts, 1);
   assert.equal(door.counts.anonymousButtons, 1);
   assert.equal(door.counts.doors, 1);
+});
+
+test("discoverMinigameComponents recognizes func_tanktrain as RIDEABLE_PLATFORM with motor count", () => {
+  const vmf = [
+    'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',
+    'world { "id" "1" "classname" "worldspawn" }',
+    'entity { "id" "40" "classname" "func_button" "targetname" "cart_go_btn" "origin" "0 0 64" connections { "OnPressed" "dojo_cart,StartForward,,0,-1" } }',
+    'entity { "id" "41" "classname" "func_tanktrain" "targetname" "dojo_cart" "origin" "64 0 64" }',
+  ].join("\n");
+
+  const res = discoverMinigameComponents(vmf);
+  assert.equal(res.componentCount, 1);
+  assert.equal(res.components[0].archetype, "RIDEABLE_PLATFORM");
+  assert.equal(res.components[0].counts.motors, 1);
+});
+
+test("decompressBspBuffer and decompressZipLzmaEntry handle LZMA BSP lumps, game_lump relocation, and ZIP method 14", () => {
+  // 1. Uncompressed VBSP returns original buffer with zero copy
+  const plain = Buffer.alloc(1036 + 16, 0);
+  plain.write("VBSP", 0, "ascii");
+  plain.writeInt32LE(20, 4);
+  plain.writeInt32LE(1036, 8); // lump 0 offset
+  plain.writeInt32LE(16, 12);  // lump 0 length
+  const passthrough = decompressBspBuffer(plain);
+  assert.equal(passthrough.ok, true);
+  assert.equal(passthrough.decompressedLumps, 0);
+  assert.strictEqual(passthrough.buffer, plain);
+
+  // 2. Reject malformed PKWARE ZIP LZMA header
+  const badZip = decompressZipLzmaEntry(Buffer.from([0x09, 0x26, 0x04, 0x00, 0, 0, 0, 0, 0]), 10);
+  assert.equal(badZip.ok, false);
+
+  // 3. Real LZMA stream (valid for both Python lzma and 7z): compress via python or 7z, else skip live codec assertion
+  const rawEnt = Buffer.from('{\n"classname" "worldspawn"\n"skyname" "sky_day01_01"\n}\n', "utf8");
+  let stdLzma = null;
+  const pyComp = spawnSync(
+    "python",
+    ["-c", "import sys, lzma; sys.stdout.buffer.write(lzma.compress(sys.stdin.buffer.read(), format=lzma.FORMAT_ALONE))"],
+    { input: rawEnt, windowsHide: true }
+  );
+  if (!pyComp.error && pyComp.status === 0 && pyComp.stdout.length > 13) {
+    stdLzma = pyComp.stdout;
+  } else {
+    const tmpLz = mkdtempSync(join(tmpdir(), "ai-hammer-lztest-"));
+    try {
+      const inPath = join(tmpLz, "in.bin");
+      const outPath = join(tmpLz, "in.lzma");
+      writeFileSync(inPath, rawEnt);
+      const sz = spawnSync("7z", ["a", "-tlzma", outPath, inPath], { windowsHide: true });
+      if (!sz.error && sz.status === 0 && existsSync(outPath)) {
+        stdLzma = readFileSync(outPath);
+      }
+    } finally {
+      rmSync(tmpLz, { recursive: true, force: true });
+    }
+  }
+  if (stdLzma) {
+    // 3a. PKWARE ZIP method 14 entry round-trip
+    const zipHdr = Buffer.alloc(9);
+    zipHdr.writeUInt8(9, 0);
+    zipHdr.writeUInt8(38, 1);
+    zipHdr.writeUInt16LE(5, 2);
+    stdLzma.copy(zipHdr, 4, 0, 5);
+    const zipEntry = Buffer.concat([zipHdr, stdLzma.subarray(13)]);
+    const decZip = decompressZipLzmaEntry(zipEntry, rawEnt.length);
+    assert.equal(decZip.ok, true, decZip.error);
+    assert.equal(decZip.data.toString("utf8"), rawEnt.toString("utf8"));
+
+    // 3b. LZMA-compressed BSP lump 0 + relocated LUMP_GAME_LUMP (lump 35) sub-lump fileofs
+    const valveHdr = Buffer.alloc(17);
+    valveHdr.write("LZMA", 0, "ascii");
+    valveHdr.writeUInt32LE(rawEnt.length, 4);
+    valveHdr.writeUInt32LE(stdLzma.length - 13, 8);
+    stdLzma.copy(valveHdr, 12, 0, 5);
+    const valveLump0 = Buffer.concat([valveHdr, stdLzma.subarray(13)]);
+    const oldLump0Ofs = 1036;
+    const oldGlOfs = (oldLump0Ofs + valveLump0.length + 3) & ~3;
+    const glBuf = Buffer.alloc(4 + 16 + 8, 0);
+    glBuf.writeInt32LE(1, 0);
+    glBuf.writeInt32LE(0x73707270, 4);
+    glBuf.writeInt32LE(oldGlOfs + 20, 4 + 8); // absolute fileofs inside game lump
+    glBuf.writeInt32LE(8, 4 + 12);
+    glBuf.write("SPRPTEST", 20, "ascii");
+
+    const bsp = Buffer.alloc(oldGlOfs + glBuf.length, 0);
+    bsp.write("VBSP", 0, "ascii");
+    bsp.writeInt32LE(20, 4);
+    bsp.writeInt32LE(oldLump0Ofs, 8);
+    bsp.writeInt32LE(valveLump0.length, 12);
+    bsp.writeInt32LE(rawEnt.length, 20); // fourCC = uncompressed size
+    bsp.writeInt32LE(oldGlOfs, 8 + 35 * 16);
+    bsp.writeInt32LE(glBuf.length, 12 + 35 * 16);
+    valveLump0.copy(bsp, oldLump0Ofs);
+    glBuf.copy(bsp, oldGlOfs);
+
+    const unpacked = decompressBspBuffer(bsp);
+    assert.equal(unpacked.ok, true, unpacked.error);
+    assert.equal(unpacked.decompressedLumps, 1);
+    const outBsp = unpacked.buffer;
+    const newEntOfs = outBsp.readInt32LE(8);
+    const newEntLen = outBsp.readInt32LE(12);
+    assert.equal(outBsp.readInt32LE(20), 0, "fourCC cleared after decompress");
+    assert.equal(outBsp.toString("utf8", newEntOfs, newEntOfs + newEntLen), rawEnt.toString("utf8"));
+    const newGlOfs = outBsp.readInt32LE(8 + 35 * 16);
+    const relocatedSubOfs = outBsp.readInt32LE(newGlOfs + 4 + 8);
+    assert.equal(outBsp.toString("ascii", relocatedSubOfs, relocatedSubOfs + 8), "SPRPTEST");
+  }
 });
 
 test("D1/D2 & leak-seal: semantic skybox classification, quote-safe skybox seal, and decorative func_detail demotion", () => {

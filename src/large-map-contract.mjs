@@ -23,6 +23,7 @@ const PROTECTED_GAMEPLAY_CLASSES = Object.freeze([
   "info_teleport_destination",
   "trigger_multiple",
   "func_tracktrain",
+  "func_tanktrain",
   "path_track",
   "info_landmark",
   "prop_door_rotating",

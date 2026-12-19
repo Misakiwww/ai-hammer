@@ -43,7 +43,7 @@ export const MINIGAME_ENGINE_SCHEMA = "source1-minigame-engine-v1";
 
 const BRUSH_ENTITY_CLASSES = new Set([
   "func_door", "func_door_rotating", "func_button", "func_rot_button",
-  "func_movelinear", "func_tracktrain", "func_rotating", "func_breakable",
+  "func_movelinear", "func_tracktrain", "func_tanktrain", "func_rotating", "func_breakable",
   "func_brush", "func_wall", "func_wall_toggle", "func_illusionary",
   "func_physbox", "func_physbox_multiplayer", "func_pushable",
   "trigger_multiple", "trigger_once", "trigger_hurt", "trigger_push",
@@ -814,6 +814,7 @@ const MECHANISM_INTERACTIVE_CLASSES = new Set([
   "func_rotating",
   "func_movelinear",
   "func_tracktrain",
+  "func_tanktrain",
   "func_door",
   "func_door_rotating",
   "func_breakable",
@@ -948,14 +949,14 @@ function classifyComponentArchetype(members) {
 
   const movelinears = members.filter((m) => m.classname === "func_movelinear" && m.targetnameLower);
   const movelinearNames = new Set(movelinears.map((m) => m.targetnameLower));
-  const hasTrackTrain = members.some((m) => m.classname === "func_tracktrain");
+  const hasTrackTrain = members.some((m) => m.classname === "func_tracktrain" || m.classname === "func_tanktrain");
   const hasRideableMovelinear = movelinearNames.size > 0 && (
     members.some((m) => (m.classname === "func_button" || m.classname === "func_rot_button") && m.parentname && movelinearNames.has(m.parentname.toLowerCase())) ||
     members.filter((m) => m.classname.startsWith("prop_dynamic") && m.parentname && movelinearNames.has(m.parentname.toLowerCase())).length >= 3
   );
 
   const hasMotor = members.some((m) =>
-    m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_movelinear"
+    m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_tanktrain" || m.classname === "func_movelinear"
   );
   const hasHurt = members.some((m) =>
     (m.classname === "trigger_hurt" && m.damage > 0) || m.classname === "env_laser" || m.classname === "env_beam"
@@ -965,7 +966,7 @@ function classifyComponentArchetype(members) {
   );
   const hasTeleport = members.some((m) => m.classname === "trigger_teleport");
   const hasCourse = members.some((m) =>
-    m.classname === "func_breakable" || m.classname === "func_movelinear" || m.classname === "func_tracktrain" || m.classname === "trigger_push"
+    m.classname === "func_breakable" || m.classname === "func_movelinear" || m.classname === "func_tracktrain" || m.classname === "func_tanktrain" || m.classname === "trigger_push"
   );
   const hasDoor = members.some((m) =>
     m.classname === "func_door" || m.classname === "func_door_rotating" || m.classname === "func_wall_toggle" || m.classname === "func_brush"
@@ -1168,7 +1169,7 @@ export function discoverMinigameComponents(vmfInput) {
     const teleports = members.filter((m) => m.classname === "trigger_teleport");
     const hurts = members.filter((m) => m.classname === "trigger_hurt" && m.damage > 0);
     const motors = members.filter((m) =>
-      m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_movelinear"
+      m.classname === "func_rotating" || m.classname === "func_tracktrain" || m.classname === "func_tanktrain" || m.classname === "func_movelinear"
     );
     const doors = members.filter((m) => m.classname === "func_door" || m.classname === "func_door_rotating");
     const breakables = members.filter((m) => m.classname === "func_breakable");

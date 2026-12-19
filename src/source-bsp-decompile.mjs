@@ -34,7 +34,7 @@ import {dirname, join, resolve} from "node:path";
 import {inflateRawSync} from "node:zlib";
 import {VmfError} from "./vmf-lossless.mjs";
 import {displacementBaseSolid,displacementDispinfoLines,readBspDisplacements} from "./source-bsp-displacement-restore.mjs";
-import {decompressSourceLzma} from "./formats/lzma.mjs";
+import {decompressBspBuffer,decompressSourceLzma,decompressZipLzmaEntry,extractLzmaZipArchiveToDir} from "./formats/lzma.mjs";
 
 export const SOURCE1_BSP_DECOMPILE_SCHEMA="source1-bsp-decompile-v1";
 
@@ -343,12 +343,14 @@ export function readBspStaticProps(buffer,lumps){
   }
  }
  if(!sprp||sprp.filelen<=0)return {version:null,models:[],props:[],warnings};
- if(sprp.fileofs<0||sprp.fileofs+sprp.filelen>buffer.length){
+ const isCompressed=(sprp.flags&0x1)!==0;
+ const sliceEnd=isCompressed?end:(sprp.fileofs+sprp.filelen);
+ if(sprp.fileofs<0||sprp.fileofs>buffer.length||sliceEnd>buffer.length||sliceEnd<sprp.fileofs){
   warnings.push({code:"BSP_DECOMPILE_SPRP_BOUNDS",detail:"sprp game lump lies outside BSP buffer"});
   return {version:sprp.version,models:[],props:[],warnings};
  }
- let data=buffer.subarray(sprp.fileofs,sprp.fileofs+sprp.filelen);
- if((sprp.flags&0x1)!==0&&data.length>=4&&data.toString("ascii",0,4)==="LZMA"){
+ let data=buffer.subarray(sprp.fileofs,sliceEnd);
+ if(isCompressed&&data.length>=4&&data.toString("ascii",0,4)==="LZMA"){
   const dec=decompressSourceLzma(data);
   if(dec.ok&&dec.data){
    data=dec.data;
@@ -428,11 +430,30 @@ export function extractBspPakfile(bytes,outDir=null){
  const warnings=[];
  let writtenCount=0;
  const absOut=outDir?resolve(outDir):null;
+
+ // Fast single-process path when extracting to disk and the pakfile contains
+ // PKWARE LZMA (method 14) entries produced by `bspzip -repack -compress`.
+ if(absOut){
+  let scan=cdOffset,hasMethod14=false;
+  for(let i=0;i<totalEntries&&scan+46<=zip.length;i++){
+   if(zip.readUInt32LE(scan)!==0x02014b50)break;
+   if(zip.readUInt16LE(scan+10)===14){hasMethod14=true;break;}
+   scan+=46+zip.readUInt16LE(scan+28)+zip.readUInt16LE(scan+30)+zip.readUInt16LE(scan+32);
+  }
+  if(hasMethod14){
+   const batch=extractLzmaZipArchiveToDir(zip,absOut);
+   if(batch.ok){
+    return {entryCount:batch.entries.length,writtenCount:batch.writtenCount,entries:batch.entries,warnings};
+   }
+  }
+ }
+
  let cursor=cdOffset;
  for(let i=0;i<totalEntries&&cursor+46<=zip.length;i++){
   if(zip.readUInt32LE(cursor)!==0x02014b50)break;
   const method=zip.readUInt16LE(cursor+10);
   const compSize=zip.readUInt32LE(cursor+20);
+  const uncompSize=zip.readUInt32LE(cursor+24);
   const nameLen=zip.readUInt16LE(cursor+28);
   const extraLen=zip.readUInt16LE(cursor+30);
   const commentLen=zip.readUInt16LE(cursor+32);
@@ -452,6 +473,10 @@ export function extractBspPakfile(bytes,outDir=null){
   else if(method===8){
    try{content=inflateRawSync(rawPayload);}
    catch(err){warnings.push({code:"BSP_PAK_DEFLATE_FAIL",detail:`${norm}: ${err.message}`});continue;}
+  }else if(method===14){
+   const dec=decompressZipLzmaEntry(rawPayload,uncompSize);
+   if(dec.ok&&dec.data)content=dec.data;
+   else{warnings.push({code:"BSP_PAK_LZMA_FAIL",detail:`${norm}: ${dec.error}`});continue;}
   }else{
    warnings.push({code:"BSP_PAK_METHOD",detail:`${norm}: unsupported ZIP method ${method}`});
    continue;
@@ -647,7 +672,11 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   throw new VmfError("BSP_DECOMPILE_BSP_SIZE","A Source BSP byte buffer is required");
  if(bytes.length>MAX_BSP_BYTES)
   throw new VmfError("BSP_DECOMPILE_BSP_SIZE","BSP exceeds the decompile byte budget");
- const buffer=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const rawBuffer=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const bspUnpack=decompressBspBuffer(rawBuffer);
+ if(!bspUnpack.ok||!bspUnpack.buffer)
+  throw new VmfError("BSP_DECOMPILE_LZMA",bspUnpack.error||"Failed to decompress LZMA BSP lumps");
+ const buffer=bspUnpack.buffer;
  const {version,lumps}=readLumps(buffer);
  const at=BSP_DECOMPILE_LUMPS;
  const planes=readPlanes(buffer,lumps[at.PLANES]);
@@ -663,7 +692,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  let displacementRestore=null;
  const displacementSummary=(()=>{
   try{
-   const restore=readBspDisplacements(bytes);
+   const restore=readBspDisplacements(buffer);
    displacementRestore=restore;
    const stats=restore.stats;
    return {declaredFaces:stats.declaredFaces,restoredFaces:stats.restoredFaces,

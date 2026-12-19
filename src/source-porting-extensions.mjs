@@ -1289,8 +1289,8 @@ export function convertWorldClipSolidsToNodraw(vmfText, solidIds = []) {
   return { vmfText: out, convertedIds };
 }
 
-const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|texture2|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture|phongexponenttexture|lightwarptexture|ambientoccltexture|masks1|masks2)"?\s+"?([^"\s]+)"?/gim;
-const VMT_INCLUDE_KEY_RE = /^\s*"?(?:include|\$fallbackmaterial|\$bottommaterial)"?\s+"?([^"\s]+)"?/gim;
+const VMT_TEX_KEY_RE = /^\s*"?\$(?:basetexture2?|texture2|bumpmap2?|envmapmask|detail|normalmap|selfillummask|blendmodulatetexture|refracttinttexture|phongexponenttexture|lightwarptexture|ambientoccltexture|masks1|masks2)"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/gim;
+const VMT_INCLUDE_KEY_RE = /^\s*"?(?:include|\$fallbackmaterial|\$bottommaterial)"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/gim;
 
 function listVpkEntrySet(dirVpkPath) {
   const entries = new Set();
@@ -1332,11 +1332,11 @@ function extractVmtReferencedAssets(vmtText) {
   const vtfs = [];
   const text = String(vmtText || "");
   for (const m of text.matchAll(VMT_TEX_KEY_RE)) {
-    const raw = m[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vtf$/i, "").toLowerCase();
+    const raw = (m[1] ?? m[2] ?? "").trim().replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vtf$/i, "").toLowerCase();
     if (raw && !raw.startsWith("_rt_") && raw !== "env_cubemap") vtfs.push(`materials/${raw}.vtf`);
   }
   for (const m of text.matchAll(VMT_INCLUDE_KEY_RE)) {
-    const raw = m[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vmt$/i, "").toLowerCase();
+    const raw = (m[1] ?? m[2] ?? "").trim().replaceAll("\\", "/").replace(/^\/+/, "").replace(/^materials\//i, "").replace(/\.vmt$/i, "").toLowerCase();
     if (raw) vmts.push(`materials/${raw}.vmt`);
   }
   return { vmts, vtfs };
@@ -2171,12 +2171,12 @@ export function upgradeCutoutVmtsToAlphaTest(
         if (!/"?\$translucent"?\s+"?1"?/i.test(stripped)) continue;
         if (/"?\$alphatest"?\s+"?1"?/i.test(stripped)) continue;
 
-        const baseMatch = stripped.match(/"?\$basetexture"?\s+"?([^"\s}]+)"?/i);
+        const baseMatch = stripped.match(/"?\$basetexture"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/i);
         if (!baseMatch) {
           skippedNoVtf++;
           continue;
         }
-        const texRel = baseMatch[1].replaceAll("\\", "/").replace(/^\/+/, "").replace(/\.vtf$/i, "");
+        const texRel = (baseMatch[1] ?? baseMatch[2] ?? "").trim().replaceAll("\\", "/").replace(/^\/+/, "").replace(/\.vtf$/i, "");
         const vtfPath = join(matsRoot, `${texRel}.vtf`);
         if (!existsSync(vtfPath)) {
           skippedNoVtf++;
