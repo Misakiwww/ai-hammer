@@ -1021,74 +1021,62 @@ export function migrateVmfCompatibility(vmfInput, {
     grenadeClipNormalized = { pureClipSolids: gc.pureClipSolids, mixedNodrawSolids: gc.mixedNodrawSolids };
   }
   let skyboxClipFixed = 0;
-  if (!dryRun && /tools\/toolsplayerclip/i.test(outText) && /tools\/toolsskybox/i.test(outText)) {
-    const worldOpen = outText.indexOf("{", outText.search(/(?:^|\r?\n)world\s*\{/));
-    if (worldOpen >= 0) {
-      let d = 0, iq = false, worldEnd = -1;
-      for (let i = worldOpen; i < outText.length; i++) {
-        const ch = outText[i];
-        if (ch === '"' && outText[i - 1] !== "\\") iq = !iq;
-        else if (!iq) {
-          if (ch === "{") d++;
-          else if (ch === "}") { d--; if (d === 0) { worldEnd = i; break; } }
-        }
+  let mixedPlayerClipFixed = 0;
+  if (!dryRun && /tools\/tools(?:player)?clip/i.test(outText)) {
+    const parts = [];
+    let cursor = 0;
+    let inQuotes = false;
+    for (let i = 0; i < outText.length; i++) {
+      const ch = outText[i];
+      if (ch === '"' && outText[i - 1] !== "\\") {
+        inQuotes = !inQuotes;
+        continue;
       }
-      if (worldEnd > worldOpen) {
-        const worldSlice = outText.slice(worldOpen, worldEnd + 1);
-        const parts = [];
-        let cursor = 0;
-        let depth = 0;
-        let inQuotes = false;
-        for (let i = 0; i < worldSlice.length; i++) {
-          const ch = worldSlice[i];
-          if (ch === '"' && worldSlice[i - 1] !== "\\") {
-            inQuotes = !inQuotes;
-            continue;
-          }
-          if (inQuotes) continue;
-          if (ch === "{") {
-            depth++;
-            continue;
-          }
-          if (ch === "}") {
-            depth--;
-            continue;
-          }
-          if (depth === 1 && worldSlice.startsWith("solid", i)) {
-            const prevCh = i > 0 ? worldSlice[i - 1] : " ";
-            const afterWord = worldSlice[i + 5] || "";
-            if (!/[A-Za-z0-9_]/.test(prevCh) && /[\s{]/.test(afterWord)) {
-              let openIdx = i + 5;
-              while (openIdx < worldSlice.length && /\s/.test(worldSlice[openIdx])) openIdx++;
-              if (worldSlice[openIdx] === "{") {
-                let sd = 0, siq = false, closeIdx = -1;
-                for (let j = openIdx; j < worldSlice.length; j++) {
-                  const sc = worldSlice[j];
-                  if (sc === '"' && worldSlice[j - 1] !== "\\") siq = !siq;
-                  else if (!siq) {
-                    if (sc === "{") sd++;
-                    else if (sc === "}") { sd--; if (sd === 0) { closeIdx = j; break; } }
-                  }
-                }
-                if (closeIdx > openIdx) {
-                  const solidBlock = worldSlice.slice(i, closeIdx + 1);
-                  if (/TOOLS\/TOOLSPLAYERCLIP/i.test(solidBlock) && /TOOLS\/TOOLSSKYBOX/i.test(solidBlock)) {
-                    skyboxClipFixed++;
-                    parts.push(worldSlice.slice(cursor, i));
-                    parts.push(solidBlock.replace(/TOOLS\/TOOLSPLAYERCLIP/gi, "TOOLS/TOOLSSKYBOX"));
-                    cursor = closeIdx + 1;
-                  }
-                  i = closeIdx;
+      if (inQuotes) continue;
+      if (outText.startsWith("solid", i)) {
+        const prevCh = i > 0 ? outText[i - 1] : " ";
+        const afterWord = outText[i + 5] || "";
+        if (!/[A-Za-z0-9_]/.test(prevCh) && /[\s{]/.test(afterWord)) {
+          let openIdx = i + 5;
+          while (openIdx < outText.length && /\s/.test(outText[openIdx])) openIdx++;
+          if (outText[openIdx] === "{") {
+            let sd = 0, siq = false, closeIdx = -1;
+            for (let j = openIdx; j < outText.length; j++) {
+              const sc = outText[j];
+              if (sc === '"' && outText[j - 1] !== "\\") siq = !siq;
+              else if (!siq) {
+                if (sc === "{") sd++;
+                else if (sc === "}") { sd--; if (sd === 0) { closeIdx = j; break; } }
+              }
+            }
+            if (closeIdx > openIdx) {
+              const solidBlock = outText.slice(i, closeIdx + 1);
+              if (/TOOLS\/TOOLS(?:PLAYER)?CLIP/i.test(solidBlock)) {
+                const mats = [...solidBlock.matchAll(/"material"\s+"([^"]+)"/gi)].map((m) => m[1]);
+                const hasSkybox = mats.some((m) => /^TOOLS\/TOOLSSKYBOX$/i.test(m));
+                const hasVisibleMat = mats.some((m) => !/^TOOLS\//i.test(m));
+                if (hasSkybox) {
+                  skyboxClipFixed++;
+                  parts.push(outText.slice(cursor, i));
+                  parts.push(solidBlock.replace(/TOOLS\/TOOLS(?:PLAYER)?CLIP/gi, "TOOLS/TOOLSSKYBOX"));
+                  cursor = closeIdx + 1;
+                } else if (hasVisibleMat) {
+                  // CS:S/GMod VBSP strips visible faces on any solid that mixes TOOLSPLAYERCLIP with visible materials
+                  mixedPlayerClipFixed++;
+                  parts.push(outText.slice(cursor, i));
+                  parts.push(solidBlock.replace(/TOOLS\/TOOLS(?:PLAYER)?CLIP/gi, "TOOLS/TOOLSNODRAW"));
+                  cursor = closeIdx + 1;
                 }
               }
+              i = closeIdx;
             }
           }
         }
-        if (skyboxClipFixed > 0) {
-          parts.push(worldSlice.slice(cursor));
-          outText = outText.slice(0, worldOpen) + parts.join("") + outText.slice(worldEnd + 1);
-        }
       }
+    }
+    if (skyboxClipFixed > 0 || mixedPlayerClipFixed > 0) {
+      parts.push(outText.slice(cursor));
+      outText = parts.join("");
     }
   }
   let skyboxUpgraded = false;
@@ -1124,8 +1112,8 @@ export function migrateVmfCompatibility(vmfInput, {
     schema: COMPAT_MIGRATOR_SCHEMA,
     targetBranch,
     dryRun,
-    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
-    stats: { ...stats, skyboxClipFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
+    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || mixedPlayerClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
+    stats: { ...stats, skyboxClipFixed, mixedPlayerClipFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
     luaBridgeHints,
     downgradeLedger,
     ...(grenadeClipNormalized ? { grenadeClipNormalized } : {}),

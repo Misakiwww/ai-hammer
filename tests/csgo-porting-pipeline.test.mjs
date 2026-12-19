@@ -1319,12 +1319,20 @@ test("Hardening: brace-balanced skybox clip fix, scoped $envmap dedup, and onDis
     '    side { "id" "21" "material" "TOOLS/TOOLSPLAYERCLIP" }',
     '  }',
     '}',
+    'entity {',
+    '  "id" "30"',
+    '  "classname" "func_physbox"',
+    '  "targetname" "TankPhysbox_1"',
+    '  solid { "id" "31" side { "id" "32" "material" "METAL/HR_METAL/HR_METAL_WALL_C" } side { "id" "33" "material" "TOOLS/TOOLSPLAYERCLIP" } }',
+    '}',
   ].join("\n");
   const mig = migrateVmfCompatibility(spaceVmf, { targetBranch: "gmod-css" });
   const out = Buffer.from(mig.bytes).toString("utf8");
   assert.equal(mig.stats.skyboxClipFixed, 1);
+  assert.equal(mig.stats.mixedPlayerClipFixed, 1);
   assert.ok(!out.includes('"id" "12" "material" "TOOLS/TOOLSPLAYERCLIP"'));
   assert.ok(out.includes('"id" "21" "material" "TOOLS/TOOLSPLAYERCLIP"'));
+  assert.ok(out.includes('"id" "33" "material" "TOOLS/TOOLSNODRAW"'));
 
   // 2. Scoped $envmap dedup keeps sub-block $envmap intact while deduplicating same-block duplicates
   const scopedVmt = [
@@ -1391,6 +1399,31 @@ test("Hardening: brace-balanced skybox clip fix, scoped $envmap dedup, and onDis
     assert.ok(!res.written.includes("materials/models/props_urban/bench002.vtf"));
     assert.ok(!res.written.includes("materials/shared/target_detail.vtf"));
     assert.equal(readFileSync(join(dir, "materials/models/props_urban/bench002.vtf"))[63], 0x7f);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upgradeCutoutVmtsToAlphaTest preserves semi-transparent glass while upgrading foliage/fence cutouts", async () => {
+  const { upgradeCutoutVmtsToAlphaTest } = await import("../src/source-porting-extensions.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-cutout-glass-"));
+  try {
+    mkdirSync(join(dir, "materials", "glass"), { recursive: true });
+    mkdirSync(join(dir, "materials", "props"), { recursive: true });
+    writeFileSync(
+      join(dir, "materials", "glass", "combineglass001a.vmt"),
+      '"LightmappedGeneric"\n{\n\t"$basetexture" "glass/combineglass001a"\n\t"$surfaceprop" "glass"\n\t"$translucent" "1"\n}\n',
+      "utf8"
+    );
+    writeFileSync(
+      join(dir, "materials", "props", "fence_chainlink.vmt"),
+      '"LightmappedGeneric"\n{\n\t"$basetexture" "props/fence_chainlink"\n\t"$translucent" "1"\n}\n',
+      "utf8"
+    );
+    const res = upgradeCutoutVmtsToAlphaTest(dir, { dryRun: false });
+    assert.equal(res.upgraded, 1);
+    assert.ok(readFileSync(join(dir, "materials/glass/combineglass001a.vmt"), "utf8").includes('"$translucent" "1"'));
+    assert.ok(readFileSync(join(dir, "materials/props/fence_chainlink.vmt"), "utf8").includes('"$alphatest" "1"'));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

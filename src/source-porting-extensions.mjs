@@ -2062,7 +2062,8 @@ export function mergeStaticFuncIllusionaries(vmfText, { cellSize = 1024 } = {}) 
 export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {}) {
   const matsRoot = join(assetsDir, "materials");
   if (!existsSync(matsRoot)) return { scanned: 0, upgraded: 0, files: [] };
-  const CUTOUT_NAME_RE = /(grass|foliage|leaf|leaves|vine|bush|fern|tree|branch|fence|grate|chainlink|cage|railing|ladder|glass)/i;
+  // Never convert semi-transparent glass to binary $alphatest (turns alpha>=0.5 glass into opaque solid sheets)
+  const CUTOUT_NAME_RE = /(grass|foliage|leaf|leaves|vine|bush|fern|tree|branch|fence|grate|chainlink|cage|railing|ladder)/i;
   const upgradedFiles = [];
   let scanned = 0;
 
@@ -2077,7 +2078,7 @@ export function upgradeCutoutVmtsToAlphaTest(assetsDir, { dryRun = false } = {})
         if (!CUTOUT_NAME_RE.test(rel)) continue;
         const raw = readFileSync(abs, "utf8");
         if (!/^\s*"?(LightmappedGeneric|VertexLitGeneric)"?/im.test(raw)) continue;
-        if (/%compilewater|\$additive|\$alpha\b|Water|Refract/i.test(raw)) continue;
+        if (/%compilewater|\$additive|\$alpha\b|Water|Refract|\$surfaceprop"?\s+"?glass\b/i.test(raw)) continue;
         if (!/"\$translucent"\s+"?1"?/i.test(raw)) continue;
         if (/"\$alphatest"\s+"?1"?/i.test(raw)) continue;
 

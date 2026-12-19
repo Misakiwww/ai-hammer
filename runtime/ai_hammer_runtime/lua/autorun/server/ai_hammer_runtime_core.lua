@@ -90,12 +90,6 @@ local function exitGameUiVehicle(ply, opts)
     local physbox = st.physboxName and ents.FindByName(st.physboxName)[1] or nil
     if st.kind == "drive" then
         ply:SetParent(nil)
-        ply:SetMoveType(MOVETYPE_WALK)
-        if isfunction(ply.RemoveFlags) then
-            if FL_ATCONTROLS then ply:RemoveFlags(FL_ATCONTROLS) end
-            if FL_FROZEN then ply:RemoveFlags(FL_FROZEN) end
-        end
-        if isfunction(ply.Freeze) then ply:Freeze(false) end
         if not (opts and opts.skipTeleport) and ply:Alive() then
             local safePos = findSafeVehicleExitPos(ply, physbox)
             if safePos then
@@ -104,6 +98,12 @@ local function exitGameUiVehicle(ply, opts)
             end
         end
     end
+    ply:SetMoveType(MOVETYPE_WALK)
+    if isfunction(ply.RemoveFlags) then
+        if FL_ATCONTROLS then ply:RemoveFlags(FL_ATCONTROLS) end
+        if FL_FROZEN then ply:RemoveFlags(FL_FROZEN) end
+    end
+    if isfunction(ply.Freeze) then ply:Freeze(false) end
 
     if st.uiName and st.uiName ~= "" then
         local ui = ents.FindByName(st.uiName)[1]
@@ -332,12 +332,14 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
             local matchedVehicle = nil
             local matchedKind = nil
             local matchedTurret = nil
+            local hitWasPhysbox = false
             for _, vspec in pairs(cfg.gameUiVehicles) do
                 local pbLow = string.lower(vspec.physboxName or "")
                 local dbLow = string.lower(vspec.driveButton or "")
                 if (pbLow ~= "" and nm == pbLow) or (dbLow ~= "" and nm == dbLow) then
                     matchedVehicle = vspec
                     matchedKind = "drive"
+                    hitWasPhysbox = (pbLow ~= "" and nm == pbLow)
                     break
                 end
                 if istable(vspec.turrets) then
@@ -351,6 +353,32 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                     end
                 end
                 if matchedVehicle then break end
+            end
+
+            -- When Use hits the wrapping physbox on a multi-seat vehicle, route by closest seat button
+            -- (prevents pressing E at the turret/gunner position from entering the driver seat)
+            if matchedVehicle and hitWasPhysbox and istable(matchedVehicle.turrets) and #matchedVehicle.turrets > 0 and not VEHICLE_STATE[activator] then
+                local eyePos = activator:EyePos()
+                local eyeDir = activator:EyeAngles():Forward()
+                local seatScore = function(btnName)
+                    if not btnName or btnName == "" then return math.huge, math.huge end
+                    local b = ents.FindByName(btnName)[1]
+                    if not IsValid(b) then return math.huge, math.huge end
+                    local bp = b:WorldSpaceCenter()
+                    local toB = bp - eyePos
+                    local dist = toB:Length()
+                    local rayPerp = (toB - eyeDir * math.max(0, toB:Dot(eyeDir))):Length()
+                    return dist + rayPerp * 0.65, dist
+                end
+                local bestScore, _ = seatScore(matchedVehicle.driveButton)
+                for _, tspec in ipairs(matchedVehicle.turrets) do
+                    local tScore, tDist = seatScore(tspec.buttonName)
+                    if tDist <= 140 and tScore < bestScore then
+                        bestScore = tScore
+                        matchedKind = "turret"
+                        matchedTurret = tspec
+                    end
+                end
             end
 
             if matchedVehicle then
@@ -396,6 +424,14 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                         enteredAt = now,
                         savedWeapon = savedWep,
                     }
+                    if hitWasPhysbox then
+                        -- Manually activate turret UI + lock turret button when Use was intercepted on wrapping physbox
+                        local tUi = matchedTurret.uiName and ents.FindByName(matchedTurret.uiName)[1] or nil
+                        if IsValid(tUi) then tUi:Fire("Activate", "", 0, activator, activator) end
+                        local tBtn = matchedTurret.buttonName and ents.FindByName(matchedTurret.buttonName)[1] or nil
+                        if IsValid(tBtn) then tBtn:Fire("Lock", "", 0) end
+                        return true
+                    end
                     -- Allow native func_button OnPressed to activate turret game_ui & lock button
                     return
                 end
@@ -663,12 +699,14 @@ hook.Add("Think", "AIHammerRuntime_WeaponAura", function()
             local matchedVehicle = nil
             local matchedKind = nil
             local matchedTurret = nil
+            local hitWasPhysbox = false
             for _, vspec in pairs(cfg.gameUiVehicles) do
                 local pbLow = string.lower(vspec.physboxName or "")
                 local dbLow = string.lower(vspec.driveButton or "")
                 if (pbLow ~= "" and nm == pbLow) or (dbLow ~= "" and nm == dbLow) then
                     matchedVehicle = vspec
                     matchedKind = "drive"
+                    hitWasPhysbox = (pbLow ~= "" and nm == pbLow)
                     break
                 end
                 if istable(vspec.turrets) then
@@ -682,6 +720,32 @@ hook.Add("Think", "AIHammerRuntime_WeaponAura", function()
                     end
                 end
                 if matchedVehicle then break end
+            end
+
+            -- When Use hits the wrapping physbox on a multi-seat vehicle, route by closest seat button
+            -- (prevents pressing E at the turret/gunner position from entering the driver seat)
+            if matchedVehicle and hitWasPhysbox and istable(matchedVehicle.turrets) and #matchedVehicle.turrets > 0 and not VEHICLE_STATE[activator] then
+                local eyePos = activator:EyePos()
+                local eyeDir = activator:EyeAngles():Forward()
+                local seatScore = function(btnName)
+                    if not btnName or btnName == "" then return math.huge, math.huge end
+                    local b = ents.FindByName(btnName)[1]
+                    if not IsValid(b) then return math.huge, math.huge end
+                    local bp = b:WorldSpaceCenter()
+                    local toB = bp - eyePos
+                    local dist = toB:Length()
+                    local rayPerp = (toB - eyeDir * math.max(0, toB:Dot(eyeDir))):Length()
+                    return dist + rayPerp * 0.65, dist
+                end
+                local bestScore, _ = seatScore(matchedVehicle.driveButton)
+                for _, tspec in ipairs(matchedVehicle.turrets) do
+                    local tScore, tDist = seatScore(tspec.buttonName)
+                    if tDist <= 140 and tScore < bestScore then
+                        bestScore = tScore
+                        matchedKind = "turret"
+                        matchedTurret = tspec
+                    end
+                end
             end
 
             if matchedVehicle then
@@ -727,6 +791,14 @@ hook.Add("Think", "AIHammerRuntime_WeaponAura", function()
                         enteredAt = now,
                         savedWeapon = savedWep,
                     }
+                    if hitWasPhysbox then
+                        -- Manually activate turret UI + lock turret button when Use was intercepted on wrapping physbox
+                        local tUi = matchedTurret.uiName and ents.FindByName(matchedTurret.uiName)[1] or nil
+                        if IsValid(tUi) then tUi:Fire("Activate", "", 0, activator, activator) end
+                        local tBtn = matchedTurret.buttonName and ents.FindByName(matchedTurret.buttonName)[1] or nil
+                        if IsValid(tBtn) then tBtn:Fire("Lock", "", 0) end
+                        return true
+                    end
                     -- Allow native func_button OnPressed to activate turret game_ui & lock button
                     return
                 end

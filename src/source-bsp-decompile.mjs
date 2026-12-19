@@ -627,14 +627,20 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  const fallbackMaterialForContents=(contents,allInvisible=false)=>{
   if(contents&CONTENTS_AREAPORTAL)return "TOOLS/TOOLSAREAPORTAL";
   if(contents&CONTENTS_LADDER)return "TOOLS/TOOLSINVISIBLELADDER";
-  if((contents&CONTENTS_PLAYERCLIP)&&!(contents&CONTENTS_MONSTERCLIP))return "TOOLS/TOOLSPLAYERCLIP";
-  if(contents&CONTENTS_MONSTERCLIP)return "TOOLS/TOOLSCLIP";
-  // Invisible solid collision brushes (e.g. smooth clip walls wrapped around detailed
-  // fences/railings) carry texinfo=-1 or all-nodraw in BSP. Both TOOLS/TOOLSNODRAW and
-  // TOOLS/TOOLSINVISIBLE compile as CONTENTS_SOLID and block VRAD light rays (turning
-  // embedded fence bars pitch black). TOOLS/TOOLSPLAYERCLIP preserves smooth player
-  // collision around fences while being 100% transparent to VRAD light rays!
-  if(allInvisible&&(contents&CONTENTS_DETAIL)&&(contents&CONTENTS_SOLID))return "TOOLS/TOOLSPLAYERCLIP";
+  // Only map playerclip/monsterclip when the entire brush is invisible (no visible textured faces).
+  // Mixed visible+clip brushes (e.g. CS:GO func_physbox/func_rotating vehicle hulls carrying
+  // CONTENTS_PLAYERCLIP alongside visible metal faces) must keep TOOLS/TOOLSNODRAW on hidden
+  // backsides; otherwise VBSP strips the entire solid's visible geometry!
+  if(allInvisible){
+   if((contents&CONTENTS_PLAYERCLIP)&&!(contents&CONTENTS_MONSTERCLIP))return "TOOLS/TOOLSPLAYERCLIP";
+   if(contents&CONTENTS_MONSTERCLIP)return "TOOLS/TOOLSCLIP";
+   // Invisible solid collision brushes (e.g. smooth clip walls wrapped around detailed
+   // fences/railings) carry texinfo=-1 or all-nodraw in BSP. Both TOOLS/TOOLSNODRAW and
+   // TOOLS/TOOLSINVISIBLE compile as CONTENTS_SOLID and block VRAD light rays (turning
+   // embedded fence bars pitch black). TOOLS/TOOLSPLAYERCLIP preserves smooth player
+   // collision around fences while being 100% transparent to VRAD light rays!
+   if((contents&CONTENTS_DETAIL)&&(contents&CONTENTS_SOLID))return "TOOLS/TOOLSPLAYERCLIP";
+  }
   return DEFAULT_MATERIAL;
  };
 
