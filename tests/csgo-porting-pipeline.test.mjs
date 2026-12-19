@@ -887,6 +887,33 @@ test("BSP decompile restores TOOLS/TOOLSINVISIBLELADDER when CONTENTS_LADDER bru
   );
 });
 
+test("BSP decompile restores TOOLS/TOOLSINVISIBLELADDER for CS:GO clip-shared ladder brushes (PLAYERCLIP/GRENADECLIP) without touching visible brushes", () => {
+  for (const clipMat of ["TOOLS/TOOLSPLAYERCLIP", "TOOLS/TOOLSGRENADECLIP"]) {
+    const bsp = buildSyntheticV21BspWithSprp({
+      materialName: clipMat,
+      brushContents: 0x30000008, // CONTENTS_LADDER | CONTENTS_TRANSLUCENT | CONTENTS_GRATE
+    });
+    const dec = decompileBspToVmf(bsp);
+    assert.ok(
+      dec.vmf.includes('"material" "TOOLS/TOOLSINVISIBLELADDER"'),
+      `CONTENTS_LADDER brush carrying ${clipMat} must restore TOOLS/TOOLSINVISIBLELADDER`
+    );
+    assert.ok(
+      !dec.vmf.includes(`"material" "${clipMat}"`),
+      `No face on pure-invisible ladder brush should remain ${clipMat}`
+    );
+  }
+  const visibleBsp = buildSyntheticV21BspWithSprp({
+    materialName: "METAL/HR_METAL/HR_METAL_WALL_C_TINTDARK",
+    brushContents: 0x30000008,
+  });
+  const decVis = decompileBspToVmf(visibleBsp);
+  assert.ok(
+    !decVis.vmf.includes('"material" "TOOLS/TOOLSINVISIBLELADDER"'),
+    "Visible brush carrying CONTENTS_LADDER bit must not be turned into TOOLS/TOOLSINVISIBLELADDER"
+  );
+});
+
 test("discoverMinigameComponents groups anonymous buttons and cuts global bus nodes", () => {
   const vmf = [
     'versioninfo { "editorversion" "400" "mapversion" "1" "formatversion" "100" "prefab" "0" }',

@@ -624,14 +624,30 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
      `could be restored (${displacementSummary.failedFaces} failed); nothing in this VMF `+
      "stands for them and no dispinfo block is written"});
  }
+ const INVISIBLE_TOOL_TEXTURES=new Set([
+  "TOOLS/TOOLSNODRAW",
+  "TOOLS/TOOLSPLAYERCLIP",
+  "TOOLS/TOOLSCLIP",
+  "TOOLS/TOOLSGRENADECLIP",
+  "TOOLS/TOOLSNPCCLIP",
+  "TOOLS/TOOLSINVISIBLE",
+  "TOOLS/TOOLSINVISIBLELADDER",
+  "TOOLS/TOOLSAREAPORTAL",
+  "TOOLS/TOOLSBLOCKLIGHT",
+  "TOOLS/TOOLSBLOCKBULLETS",
+  "TOOLS/TOOLSBLOCK_LOS",
+  "TOOLS/TOOLSOCCLUDER",
+  "TOOLS/TOOLSDRONECLIP",
+ ]);
+
  const fallbackMaterialForContents=(contents,allInvisible=false)=>{
-  if(contents&CONTENTS_AREAPORTAL)return "TOOLS/TOOLSAREAPORTAL";
-  if(contents&CONTENTS_LADDER)return "TOOLS/TOOLSINVISIBLELADDER";
-  // Only map playerclip/monsterclip when the entire brush is invisible (no visible textured faces).
-  // Mixed visible+clip brushes (e.g. CS:GO func_physbox/func_rotating vehicle hulls carrying
-  // CONTENTS_PLAYERCLIP alongside visible metal faces) must keep TOOLS/TOOLSNODRAW on hidden
-  // backsides; otherwise VBSP strips the entire solid's visible geometry!
   if(allInvisible){
+   if(contents&CONTENTS_AREAPORTAL)return "TOOLS/TOOLSAREAPORTAL";
+   if(contents&CONTENTS_LADDER)return "TOOLS/TOOLSINVISIBLELADDER";
+   // Only map playerclip/monsterclip when the entire brush is invisible (no visible textured faces).
+   // Mixed visible+clip brushes (e.g. CS:GO func_physbox/func_rotating vehicle hulls carrying
+   // CONTENTS_PLAYERCLIP alongside visible metal faces) must keep TOOLS/TOOLSNODRAW on hidden
+   // backsides; otherwise VBSP strips the entire solid's visible geometry!
    if((contents&CONTENTS_PLAYERCLIP)&&!(contents&CONTENTS_MONSTERCLIP))return "TOOLS/TOOLSPLAYERCLIP";
    if(contents&CONTENTS_MONSTERCLIP)return "TOOLS/TOOLSCLIP";
    // Invisible solid collision brushes (e.g. smooth clip walls wrapped around detailed
@@ -644,7 +660,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   return DEFAULT_MATERIAL;
  };
 
- const materialOf=(sideIndex,origin=null,fallbackMat=DEFAULT_MATERIAL)=>{
+ const materialOf=(sideIndex,origin=null,fallbackMat=DEFAULT_MATERIAL,allInvisible=false)=>{
   const side=brushSides[sideIndex];
   if(!side)throw new VmfError("BSP_DECOMPILE_BRUSH_SIDE","Brush side index out of range");
   if(side.texinfo<0)return {material:fallbackMat,uaxis:"[1 0 0 0] 1",vaxis:"[0 -1 0 0] 1",lightmapScale:16};
@@ -654,13 +670,19 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   const rawName=data?strings[data.nameStringTableID]:null;
   const name=rawName?stripBspCubemapPatchMaterial(rawName):null;
   const resolved=name||fallbackMat;
-  // In CS:GO BSP v21, invisible tool brushes (CONTENTS_LADDER, CONTENTS_PLAYERCLIP,
-  // CONTENTS_MONSTERCLIP, CONTENTS_AREAPORTAL) commonly store TOOLS/TOOLSNODRAW as
-  // their brushside texinfo instead of -1. Leaving them as TOOLS/TOOLSNODRAW causes
-  // VBSP to compile them as opaque CONTENTS_SOLID world brushes that CSG-carve away
-  // adjacent visible walls/ladders and expose the skybox/void!
-  if(fallbackMat!==DEFAULT_MATERIAL&&resolved.toUpperCase()==="TOOLS/TOOLSNODRAW"){
-   return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
+  const upper=resolved.toUpperCase();
+  // Aligned with BSPSource ToolTextureMatcher (clip texinfo sharing quirk):
+  // In CS:GO BSP v21, pure invisible CONTENTS_LADDER / CONTENTS_AREAPORTAL brushes commonly
+  // share a clip/nodraw texinfo (TOOLS/TOOLSNODRAW, TOOLS/TOOLSPLAYERCLIP, TOOLS/TOOLSGRENADECLIP,
+  // TOOLS/TOOLSCLIP, TOOLS/TOOLSINVISIBLE). Restore them by BrushFlag rather than trusting the
+  // shared texinfo name, otherwise ladders silently degrade into unclimbable clip/nodraw walls!
+  if(allInvisible&&fallbackMat!==DEFAULT_MATERIAL){
+   if((fallbackMat==="TOOLS/TOOLSINVISIBLELADDER"||fallbackMat==="TOOLS/TOOLSAREAPORTAL")&&INVISIBLE_TOOL_TEXTURES.has(upper)){
+    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
+   }
+   if(upper==="TOOLS/TOOLSNODRAW"){
+    return {material:fallbackMat,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
+   }
   }
   return {material:resolved,uaxis:axisText(info.s,origin),vaxis:axisText(info.t,origin),lightmapScale:info.lightmapScale||16};
  };
@@ -726,7 +748,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
    const info=texinfo[s.texinfo];
    const data=info?texdata[info.texdata]:null;
    const nm=(data?strings[data.nameStringTableID]:"")||"";
-   return !nm||nm.toUpperCase()==="TOOLS/TOOLSNODRAW";
+   return !nm||INVISIBLE_TOOL_TEXTURES.has(nm.toUpperCase());
   });
   const fallbackMat=fallbackMaterialForContents(brush.contents,allInvisible);
   const solidId=allocate();
@@ -735,7 +757,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   sink.push(`\t\t"id" "${solidId}"`);
   for(const face of activeFaces){
    const [a,b,c]=facePlanePoints(face,solid.centroid);
-   const {material,uaxis,vaxis,lightmapScale}=materialOf(sides[face.index].sideIndex,origin,fallbackMat);
+   const {material,uaxis,vaxis,lightmapScale}=materialOf(sides[face.index].sideIndex,origin,fallbackMat,allInvisible);
    sink.push("\t\tside");
    sink.push("\t\t{");
    sink.push(`\t\t\t"id" "${allocate()}"`);
