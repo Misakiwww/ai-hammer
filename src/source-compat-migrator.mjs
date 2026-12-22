@@ -295,6 +295,73 @@ export function computeBboxAlignedPlacement({ origBox, targetBox, anglesStr, ori
  * Calibrate CS:GO light_environment & env_tonemap_controller brightness for CS:S/GMod VRAD.
  * Compensates for missing CS:GO env_cascade_light & linear sRGB exposure clamping.
  */
+/**
+ * Ensure maps compiled with VRAD -both (HDR) always have an env_tonemap_controller
+ * locking auto-exposure range so turning on the flashlight cannot collapse room brightness.
+ */
+export function ensureHdrTonemapController(vmfText) {
+  const text = String(vmfText ?? "");
+  if (/"classname"\s+"env_tonemap_controller"/i.test(text)) {
+    return { vmfText: text, injected: false };
+  }
+  const ents = text.split(/\n(?=entity\s*\{)/);
+  const brights = [];
+  let spawnOrigin = "0 0 64";
+  let foundOrigin = false;
+  for (const e of ents) {
+    const cls = e.match(/"classname"\s+"([^"]+)"/i)?.[1] ?? "";
+    if (cls === "light") {
+      const tok = (e.match(/"_light"\s+"([^"]+)"/i)?.[1] ?? "").trim().split(/\s+/)[3];
+      const b = Number(tok);
+      if (Number.isFinite(b)) brights.push(b);
+    }
+    if (!foundOrigin && /^info_player_/i.test(cls)) {
+      const om = e.match(/"origin"\s+"([^"]+)"/i);
+      if (om) { spawnOrigin = om[1]; foundOrigin = true; }
+    }
+  }
+  brights.sort((a, b) => a - b);
+  const p50 = brights.length ? brights[Math.floor(brights.length * 0.5)] : 200;
+  const isDimMap = p50 < 100;
+  const expMin = isDimMap ? "1.0" : "0.85";
+  const expMax = isDimMap ? "1.25" : "1.15";
+  let maxId = 900000;
+  for (const m of text.matchAll(/"id"\s+"(\d+)"/g)) {
+    const v = Number(m[1]);
+    if (v > maxId) maxId = v;
+  }
+  const id1 = maxId + 1;
+  const id2 = maxId + 2;
+  const block = [
+    "entity",
+    "{",
+    `	"id" "${id1}"`,
+    `	"classname" "env_tonemap_controller"`,
+    `	"targetname" "ai_hammer_tonemap"`,
+    `	"origin" "${spawnOrigin}"`,
+    "}",
+    "entity",
+    "{",
+    `	"id" "${id2}"`,
+    `	"classname" "logic_auto"`,
+    `	"spawnflags" "0"`,
+    `	"origin" "${spawnOrigin}"`,
+    "	connections",
+    "	{",
+    `		"OnMapSpawn" "ai_hammer_tonemap,SetAutoExposureMin,${expMin},0,-1"`,
+    `		"OnMapSpawn" "ai_hammer_tonemap,SetAutoExposureMax,${expMax},0,-1"`,
+    `		"OnMapSpawn" "ai_hammer_tonemap,SetBloomScale,0.25,0,-1"`,
+    `		"OnMapSpawn" "ai_hammer_tonemap,SetTonemapRate,0.1,0,-1"`,
+    "	}",
+    "}",
+  ].join("\n");
+  const insertIdx = text.search(/\n(?:cameras|cordon)\s*\{/);
+  const out = insertIdx >= 0
+    ? text.slice(0, insertIdx) + "\n" + block + text.slice(insertIdx)
+    : text.trimEnd() + "\n" + block + "\n";
+  return { vmfText: out, injected: true, p50, expMin, expMax };
+}
+
 export function calibrateCsgoLightingForGmod(vmfText, {
   lightScale = 1.45,
   ambientScale = 1.65,
@@ -1101,6 +1168,15 @@ export function migrateVmfCompatibility(vmfInput, {
       to: "sky_day01_01",
     });
   }
+  let hdrTonemapInjected = null;
+  if (!dryRun) {
+    const tm = ensureHdrTonemapController(outText);
+    if (tm.injected) {
+      outText = tm.vmfText;
+      hdrTonemapInjected = { p50: tm.p50, expMin: tm.expMin, expMax: tm.expMax };
+      downgradeLedger.push({ kind: 'hdr_tonemap_injected', id: 'ai_hammer_tonemap', p50: tm.p50, expMin: tm.expMin, expMax: tm.expMax });
+    }
+  }
   let lightingCalibration = null;
   if (!dryRun && calibrateLighting) {
     const cal = calibrateCsgoLightingForGmod(outText);
@@ -1123,11 +1199,12 @@ export function migrateVmfCompatibility(vmfInput, {
     schema: COMPAT_MIGRATOR_SCHEMA,
     targetBranch,
     dryRun,
-    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || mixedPlayerClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
+    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || mixedPlayerClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(hdrTonemapInjected) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
     stats: { ...stats, skyboxClipFixed, mixedPlayerClipFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
     luaBridgeHints,
     downgradeLedger,
     ...(grenadeClipNormalized ? { grenadeClipNormalized } : {}),
+    ...(hdrTonemapInjected ? { hdrTonemapInjected } : {}),
     ...(lightingCalibration ? { lightingCalibration } : {}),
     ...(subTickIoNormalized ? { subTickIoNormalized } : {}),
     bytes: Buffer.from(outText, "utf8"),
