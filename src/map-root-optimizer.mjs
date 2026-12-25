@@ -9,7 +9,7 @@
  *     teleports, or landmarks
  *   - Supports `dryRun: true` and returns exact structured metrics
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { VmfError, parseVmf } from "./vmf-lossless.mjs";
 
@@ -229,8 +229,10 @@ export function downgradeSafeDynamicProps(vmfBytes, { excludeIds = [], staticPro
     const tn = (pm.get("targetname")?.value ?? "").trim();
     const pn = (pm.get("parentname")?.value ?? "").trim();
     const anim = (pm.get("defaultanim")?.value ?? "").trim();
+    const rc = (pm.get("rendercolor")?.value ?? "").trim();
+    const hasCustomTint = Boolean(rc) && rc !== "255 255 255";
     const hasConn = ent.children.some((c) => c.kind === "block" && c.name === "connections");
-    if (skip.has(id) || tn || pn || anim || hasConn) {
+    if (skip.has(id) || tn || pn || anim || hasCustomTint || hasConn) {
       protectedSkipped++;
       continue;
     }
@@ -910,6 +912,280 @@ export function injectOptimizationBrushes(vmfBytes, specs = [], { dryRun = false
     schema: MAP_OPTIMIZER_SCHEMA,
     dryRun,
     stats: counts,
+    bytes: Buffer.from(outText, "utf8"),
+  };
+}
+
+/**
+ * 9. Build a `Map<lowercaseModelPath, { diag, isStaticProp }>` from extracted `contentDirs`
+ *    (`models/<subdir>/<name>.mdl` 160-byte `IDST` binary header) so `applyFiveTierStaticPropPolicy`
+ *    runs deterministically during one-shot map porting without needing a GMA container.
+ */
+export function buildMdlBboxMapFromDirs(contentDirs = []) {
+  const map = new Map();
+  for (const root of contentDirs) {
+    const modelsRoot = path.join(root, "models");
+    if (!existsSync(modelsRoot)) continue;
+    const walk = (dir) => {
+      for (const e of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, e.name);
+        if (e.isDirectory()) walk(full);
+        else if (e.name.toLowerCase().endsWith(".mdl")) {
+          const rel = path.relative(root, full).replaceAll("\\", "/").toLowerCase();
+          if (map.has(rel)) continue;
+          try {
+            const buf = readFileSync(full);
+            if (buf.length < 160 || buf.toString("ascii", 0, 4) !== "IDST") continue;
+            const hmin = [buf.readFloatLE(104), buf.readFloatLE(108), buf.readFloatLE(112)];
+            const hmax = [buf.readFloatLE(116), buf.readFloatLE(120), buf.readFloatLE(124)];
+            const vmin = [buf.readFloatLE(128), buf.readFloatLE(132), buf.readFloatLE(136)];
+            const vmax = [buf.readFloatLE(140), buf.readFloatLE(144), buf.readFloatLE(148)];
+            const hDiag = Math.hypot(hmax[0] - hmin[0], hmax[1] - hmin[1], hmax[2] - hmin[2]);
+            const vDiag = Math.hypot(vmax[0] - vmin[0], vmax[1] - vmin[1], vmax[2] - vmin[2]);
+            const diag = Number.isFinite(hDiag) && hDiag > 1 ? hDiag : (Number.isFinite(vDiag) ? vDiag : 0);
+            const isStaticProp = (buf.readUInt32LE(152) & 0x10) !== 0;
+            map.set(rel, { diag: +diag.toFixed(1), isStaticProp });
+          } catch {
+            // Skip unreadable model file
+          }
+        }
+      }
+    };
+    walk(modelsRoot);
+  }
+  return map;
+}
+
+/**
+ * 10. Quietly set `No Dynamic Light` (spawnflag bit 2) on `point_spotlight` entities.
+ *     Preserves 100% of volumetric beam, halo sprite, rotation, and TurnOn/TurnOff I/O
+ *     while eliminating expensive per-frame `dlight_t` lightmap rebuilds in 24-player combat.
+ */
+export function optimizeDynamicLightsAndSpotlights(
+  vmfBytes,
+  { disableSpotlightDynamicLight = true, dryRun = false } = {},
+) {
+  const buf = vmfBytes instanceof Uint8Array ? vmfBytes : Buffer.from(String(vmfBytes), "utf8");
+  const parsed = parseVmf(buf);
+  const text = parsed.text;
+  const eol = detectEol(text);
+  const edits = [];
+  let totalSpotlights = 0, spotlightsNoDynAdded = 0, lightDynamicsFound = 0;
+
+  for (const ent of parsed.entities) {
+    const pm = getPairNodes(ent);
+    const cls = (pm.get("classname")?.value ?? "").toLowerCase();
+    if (cls === "light_dynamic") {
+      lightDynamicsFound++;
+      continue;
+    }
+    if (cls !== "point_spotlight" || !disableSpotlightDynamicLight) continue;
+    totalSpotlights++;
+    const curFlags = Number(pm.get("spawnflags")?.value ?? "0");
+    if (!Number.isFinite(curFlags)) continue;
+    if ((curFlags & 2) === 0) {
+      const repl = setOrInsertPairsInBlock(text, ent, { spawnflags: String(curFlags | 2) }, eol);
+      edits.push({ start: ent.span[0], end: ent.span[1], replacement: repl });
+      spotlightsNoDynAdded++;
+    }
+  }
+
+  const outText = dryRun ? text : applySpanEdits(text, edits);
+  return {
+    schema: MAP_OPTIMIZER_SCHEMA,
+    dryRun,
+    stats: { totalSpotlights, spotlightsNoDynAdded, lightDynamicsFound },
+    bytes: Buffer.from(outText, "utf8"),
+  };
+}
+
+const DANGEROUS_SERVER_CMD_RE = /(?:^|;|\s)(phys_pushscale|sv_airaccelerate|sv_accelerate|sv_gravity|sv_friction|sv_maxvelocity|sv_cheats|mp_friendlyfire|mp_teammates_are_enemies|mp_roundtime|mp_timelimit|mp_freezetime|host_timescale|phys_timescale|quit|exit|_restart|changelevel|map|rcon_password|sv_allowupload)\b/i;
+
+/**
+ * 11. Silently remediate proven Source 1 / GMod `srcds` crash & edict-exhaustion hazards
+ *     without false-positive blocking gates:
+ *     - Strip dangerous physics/server cvar hijacks (`phys_pushscale 750`, `sv_airaccelerate 10000`, etc.)
+ *       sent to `point_servercommand` / `point_clientcommand` while preserving harmless `say` broadcasts.
+ *     - Add `>= 0.05s` unwind delay when a child entity fires `Kill` / `KillHierarchy` at its own
+ *       parent/ancestor on `delay == 0` (prevents C++ `Break()` / `Touch()` VPhysics UAF crash).
+ *     - Upgrade `!self,Kill` -> `!self,KillHierarchy` (min delay `0.02s`) on `point_template`
+ *       parent entities that own child template entities (prevents 2048 edict leaks in loops).
+ *     - Throttle explicit `0 <= wait < 1` spam on `func_button` entities that trigger `ForceSpawn`
+ *       or `game_player_equip` (never touches `wait = -1` single-use stay-pressed buttons).
+ */
+export function sanitizeServerCrashHazards(
+  vmfBytes,
+  {
+    minAncestorKillDelay = 0.05,
+    minSpawnerButtonWait = 2,
+    dryRun = false,
+  } = {},
+) {
+  const buf = vmfBytes instanceof Uint8Array ? vmfBytes : Buffer.from(String(vmfBytes), "utf8");
+  const parsed = parseVmf(buf);
+  const text = parsed.text;
+  const eol = detectEol(text);
+
+  const serverCmdNames = new Set();
+  const equipOrMakerNames = new Set();
+  const parentByTarget = new Map();
+  const childrenByParent = new Map();
+  const templateMembers = new Set();
+
+  for (const ent of parsed.entities) {
+    const pm = getPairNodes(ent);
+    const cls = (pm.get("classname")?.value ?? "").toLowerCase();
+    const tn = (pm.get("targetname")?.value ?? "").trim();
+    const tnLow = tn.toLowerCase();
+    const pnLow = (pm.get("parentname")?.value ?? "").trim().toLowerCase();
+
+    if (tnLow) {
+      if (cls === "point_servercommand" || cls === "point_clientcommand") serverCmdNames.add(tnLow);
+      if (cls === "game_player_equip" || cls === "env_entity_maker" || cls === "point_template" || cls.startsWith("weapon_") || cls.startsWith("item_")) {
+        equipOrMakerNames.add(tnLow);
+      }
+      if (pnLow) {
+        parentByTarget.set(tnLow, pnLow);
+        if (!childrenByParent.has(pnLow)) childrenByParent.set(pnLow, new Set());
+        childrenByParent.get(pnLow).add(tnLow);
+      }
+    }
+    if (cls === "point_template") {
+      for (let i = 1; i <= 16; i++) {
+        const key = `template${String(i).padStart(2, "0")}`;
+        const val = (pm.get(key)?.value ?? "").trim().toLowerCase();
+        if (val) templateMembers.add(val);
+      }
+    }
+  }
+
+  const isAncestorOf = (childName, candidateAncestor, entParentLow) => {
+    if (!candidateAncestor) return false;
+    const cand = candidateAncestor.toLowerCase();
+    const seen = new Set();
+    let cur = entParentLow || (childName ? parentByTarget.get(childName.toLowerCase()) : null);
+    while (cur && !seen.has(cur)) {
+      if (cur === cand) return true;
+      seen.add(cur);
+      cur = parentByTarget.get(cur);
+    }
+    return false;
+  };
+
+  const edits = [];
+  let dangerousServerCmdsStripped = 0;
+  let sameFrameAncestorKillsDelayed = 0;
+  let templateParentKillsUpgraded = 0;
+  let spawnerButtonsThrottled = 0;
+
+  for (const ent of parsed.entities) {
+    const pm = getPairNodes(ent);
+    const cls = (pm.get("classname")?.value ?? "").toLowerCase();
+    const tnLow = (pm.get("targetname")?.value ?? "").trim().toLowerCase();
+    const pnLow = (pm.get("parentname")?.value ?? "").trim().toLowerCase();
+    const isTemplateParentWithChildren = Boolean(
+      tnLow && templateMembers.has(tnLow) && childrenByParent.get(tnLow)?.size > 0,
+    );
+
+    let triggersSpawner = false;
+    const connEdits = [];
+
+    for (const child of ent.children) {
+      if (child.kind !== "block" || child.name !== "connections") continue;
+      for (const conn of child.children) {
+        if (conn.kind !== "pair" || !conn.valueSpan) continue;
+        const sep = conn.value.includes("\x1b") ? "\x1b" : ",";
+        const parts = conn.value.split(sep);
+        if (parts.length < 4) continue;
+        const target = (parts[0] ?? "").trim();
+        const targetLow = target.toLowerCase();
+        const input = (parts[1] ?? "").trim();
+        const inputLow = input.toLowerCase();
+        const param = (parts[2] ?? "").trim();
+        const delayNum = Number((parts[3] ?? "0").trim());
+
+        if (equipOrMakerNames.has(targetLow) || inputLow === "forcespawn") {
+          triggersSpawner = true;
+        }
+
+        // 1) Strip dangerous server/physics cvar commands
+        if (inputLow === "command" && (serverCmdNames.has(targetLow) || targetLow === "!self") && DANGEROUS_SERVER_CMD_RE.test(param)) {
+          let lineStart = conn.span[0];
+          while (lineStart > child.span[0] && (text[lineStart - 1] === "\t" || text[lineStart - 1] === " ")) lineStart--;
+          let lineEnd = conn.span[1];
+          if (text[lineEnd] === "\r") lineEnd++;
+          if (text[lineEnd] === "\n") lineEnd++;
+          connEdits.push({ start: lineStart, end: lineEnd, replacement: "" });
+          dangerousServerCmdsStripped++;
+          continue;
+        }
+
+        // 2) Child killing its own parent/ancestor on same frame (delay < 0.05) -> bump delay
+        if ((inputLow === "kill" || inputLow === "killhierarchy") && pnLow && isAncestorOf(tnLow, targetLow, pnLow)) {
+          if (!Number.isFinite(delayNum) || delayNum < minAncestorKillDelay) {
+            const nextParts = [...parts];
+            nextParts[3] = String(minAncestorKillDelay);
+            connEdits.push({
+              start: conn.valueSpan[0],
+              end: conn.valueSpan[1],
+              replacement: `"${nextParts.join(sep)}"`,
+            });
+            sameFrameAncestorKillsDelayed++;
+            continue;
+          }
+        }
+
+        // 3) Template parent firing !self,Kill while owning child entities -> upgrade to KillHierarchy
+        if (isTemplateParentWithChildren && inputLow === "kill" && (targetLow === "!self" || targetLow === tnLow)) {
+          const nextParts = [...parts];
+          nextParts[1] = "KillHierarchy";
+          if (!Number.isFinite(delayNum) || delayNum < 0.02) nextParts[3] = "0.02";
+          connEdits.push({
+            start: conn.valueSpan[0],
+            end: conn.valueSpan[1],
+            replacement: `"${nextParts.join(sep)}"`,
+          });
+          templateParentKillsUpgraded++;
+        }
+      }
+    }
+
+    // 4) Spawner func_button with explicit 0 <= wait < 1 -> throttle to minSpawnerButtonWait
+    if (cls === "func_button" && triggersSpawner) {
+      const waitNode = pm.get("wait");
+      if (waitNode && waitNode.valueSpan) {
+        const w = Number(waitNode.value.trim());
+        if (Number.isFinite(w) && w >= 0 && w < 1) {
+          connEdits.push({
+            start: waitNode.valueSpan[0],
+            end: waitNode.valueSpan[1],
+            replacement: `"${minSpawnerButtonWait}"`,
+          });
+          spawnerButtonsThrottled++;
+        }
+      }
+    }
+
+    if (connEdits.length > 0) {
+      edits.push(...connEdits);
+    }
+  }
+
+  const outText = dryRun ? text : applySpanEdits(text, edits);
+  return {
+    schema: MAP_OPTIMIZER_SCHEMA,
+    dryRun,
+    stats: {
+      dangerousServerCmdsStripped,
+      sameFrameAncestorKillsDelayed,
+      templateParentKillsUpgraded,
+      spawnerButtonsThrottled,
+      totalRemediations:
+        dangerousServerCmdsStripped
+        + sameFrameAncestorKillsDelayed
+        + templateParentKillsUpgraded
+        + spawnerButtonsThrottled,
+    },
     bytes: Buffer.from(outText, "utf8"),
   };
 }
