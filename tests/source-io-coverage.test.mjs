@@ -1,0 +1,406 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import {
+  IO_COVERAGE_SCHEMA,
+  IO_GRAPH_SCHEMA,
+  buildMapIoGraph,
+  reconcileIoCoverage,
+} from "../src/source-io-coverage.mjs";
+
+function makeBoxSolid(id, minX, minY, minZ, maxX, maxY, maxZ, material = "DEV/DEV_MEASUREGENERIC01B") {
+  return `
+  solid
+  {
+    "id" "${id}"
+    side
+    {
+      "id" "${id}1"
+      "plane" "(${minX} ${maxY} ${maxZ}) (${maxX} ${maxY} ${maxZ}) (${maxX} ${minY} ${maxZ})"
+      "material" "${material}"
+    }
+    side
+    {
+      "id" "${id}2"
+      "plane" "(${minX} ${minY} ${minZ}) (${maxX} ${minY} ${minZ}) (${maxX} ${maxY} ${minZ})"
+      "material" "${material}"
+    }
+    side
+    {
+      "id" "${id}3"
+      "plane" "(${minX} ${maxY} ${maxZ}) (${minX} ${minY} ${maxZ}) (${minX} ${minY} ${minZ})"
+      "material" "${material}"
+    }
+    side
+    {
+      "id" "${id}4"
+      "plane" "(${maxX} ${maxY} ${minZ}) (${maxX} ${minY} ${minZ}) (${maxX} ${minY} ${maxZ})"
+      "material" "${material}"
+    }
+    side
+    {
+      "id" "${id}5"
+      "plane" "(${maxX} ${maxY} ${maxZ}) (${minX} ${maxY} ${maxZ}) (${minX} ${maxY} ${minZ})"
+      "material" "${material}"
+    }
+    side
+    {
+      "id" "${id}6"
+      "plane" "(${maxX} ${minY} ${minZ}) (${minX} ${minY} ${minZ}) (${minX} ${minY} ${maxZ})"
+      "material" "${material}"
+    }
+  }`;
+}
+
+function makeFixtureVmf() {
+  return `versioninfo
+{
+  "editorversion" "400"
+  "formatversion" "100"
+}
+world
+{
+  "id" "1"
+  "classname" "worldspawn"
+  ${makeBoxSolid(10, -512, -512, -32, 512, 512, 0)}
+  ${makeBoxSolid(11, -16, -64, 0, 0, 64, 128)}
+}
+entity
+{
+  "id" "100"
+  "classname" "filter_activator_team"
+  "targetname" "ct_only"
+  "filterteam" "3"
+  "Negated" "0"
+}
+entity
+{
+  "id" "101"
+  "classname" "func_button"
+  "targetname" "btn_door"
+  "filtername" "ct_only"
+  ${makeBoxSolid(1010, 0, -12, 48, 8, 12, 64)}
+  connections
+  {
+    "OnPressed" "main_door,Open,,0,-1"
+  }
+}
+entity
+{
+  "id" "102"
+  "classname" "func_door"
+  "targetname" "main_door"
+  ${makeBoxSolid(1020, 200, -32, 0, 216, 32, 96)}
+}
+entity
+{
+  "id" "103"
+  "classname" "func_button"
+  "targetname" "btn_case"
+  ${makeBoxSolid(1030, 120, -12, 48, 128, 12, 64)}
+  connections
+  {
+    "OnPressed" "rand_case,PickRandom,,0,-1"
+  }
+}
+entity
+{
+  "id" "104"
+  "classname" "logic_case"
+  "targetname" "rand_case"
+  connections
+  {
+    "OnCase01" "equip_a,Use,,0,-1"
+    "OnCase02" "equip_b,Use,,0,-1"
+  }
+}
+entity
+{
+  "id" "105"
+  "classname" "game_player_equip"
+  "targetname" "equip_a"
+  "origin" "128 0 16"
+}
+entity
+{
+  "id" "106"
+  "classname" "game_player_equip"
+  "targetname" "equip_b"
+  "origin" "128 32 16"
+}
+entity
+{
+  "id" "107"
+  "classname" "trigger_hurt"
+  "targetname" "pit_hurt"
+  ${makeBoxSolid(1070, 300, 0, 0, 364, 64, 64, "TOOLS/TOOLSTRIGGER")}
+  ${makeBoxSolid(1071, 460, 0, 0, 492, 32, 32, "TOOLS/TOOLSTRIGGER")}
+}
+entity
+{
+  "id" "108"
+  "classname" "func_button"
+  "targetname" "btn_inert"
+  ${makeBoxSolid(1080, -200, 0, 48, -192, 16, 64)}
+}
+entity
+{
+  "id" "109"
+  "classname" "trigger_hurt"
+  "targetname" "dead_hurt"
+  "StartDisabled" "1"
+  ${makeBoxSolid(1090, -300, 0, 0, -250, 50, 50, "TOOLS/TOOLSTRIGGER")}
+}
+`;
+}
+
+describe("source-io-coverage L1 graph & reconciliation (ADR 0004)", () => {
+  it("extracts live entries, guards, sinks, and filters inert/unreachable entries", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    assert.equal(graph.schema, IO_GRAPH_SCHEMA);
+    assert.equal(graph.stats.liveEntriesCount, 3);
+    assert.equal(graph.stats.inertEntriesCount, 1);
+    assert.equal(graph.stats.unreachableEntriesCount, 1);
+    assert.equal(graph.stats.guardsCount, 1);
+
+    const btnDoor = graph.liveEntries.find((e) => e.targetname === "btn_door");
+    assert.ok(btnDoor);
+    assert.equal(btnDoor.guardId, "guard:ct_only");
+    assert.equal(btnDoor.sinks.length, 1);
+    assert.equal(btnDoor.sinks[0].targetname, "main_door");
+
+    // Wall is on -X side (-16..0); +X candidate must outrank -X blocked candidate
+    assert.ok(btnDoor.candidateStandPositions.length >= 2);
+    assert.equal(btnDoor.candidateStandPositions[0].clearBody, true);
+    assert.equal(btnDoor.candidateStandPositions[0].clearSight, true);
+    assert.notEqual(btnDoor.candidateStandPositions[0].dir, "-x");
+
+    // Multi-solid trigger_hurt must pick largest solid's interior center (332, 32, 32)
+    const pitHurt = graph.liveEntries.find((e) => e.targetname === "pit_hurt");
+    assert.ok(pitHurt);
+    assert.equal(pitHurt.solidCount, 2);
+    assert.deepEqual(pitHurt.samplePos, { x: 332, y: 32, z: 32 });
+  });
+
+  it("fails closed when an entry is only pressed without downstream sink or guard negative test", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    const cov = reconcileIoCoverage(graph, {
+      events: [
+        { kind: "accept_input", ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 3 },
+      ],
+    });
+    assert.equal(cov.schema, IO_COVERAGE_SCHEMA);
+    assert.equal(cov.ok, false);
+    assert.equal(cov.uncoveredEntries.length, 2);
+    assert.equal(cov.uncoveredSinks.length, 1);
+    assert.equal(cov.uncoveredGuards.length, 1);
+    assert.deepEqual(cov.uncoveredGuards[0].missingBranches, ["rejected_blocked", "allowed_propagated"]);
+  });
+
+  it("passes when all entries, both guard branches, and >=1 logic_case sink branch are observed", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    const cov = reconcileIoCoverage(graph, {
+      events: [
+        { kind: "accept_input", ts: 10.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 2 },
+        { kind: "accept_input", ts: 13.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "accept_input", ts: 13.1, ent_name: "main_door", ent_class: "func_door", input: "Open", activator_team: 3 },
+        { kind: "accept_input", ts: 20.0, ent_name: "btn_case", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "weapon_equip", ts: 20.2, weapon_class: "weapon_smg1" },
+        { kind: "entity_take_damage", ts: 30.0, inflictor_name: "pit_hurt", inflictor_class: "trigger_hurt" },
+      ],
+    });
+    assert.equal(cov.ok, true);
+    assert.equal(cov.summary.entryCoveragePct, 100);
+    assert.equal(cov.summary.guardCoveragePct, 100);
+    assert.equal(cov.summary.entrySinkReachPct, 100);
+  });
+
+  it("catches breached team filter guard (rejected team still opens door) and unrelated global weapon_equip", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    const cov = reconcileIoCoverage(graph, {
+      events: [
+        { kind: "weapon_equip", ts: 1.0, weapon_class: "weapon_crowbar" },
+        { kind: "accept_input", ts: 10.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 2 },
+        { kind: "accept_input", ts: 10.1, ent_name: "main_door", ent_class: "func_door", input: "Open", activator_team: 2 },
+        { kind: "accept_input", ts: 13.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "accept_input", ts: 13.1, ent_name: "main_door", ent_class: "func_door", input: "Open", activator_team: 3 },
+        { kind: "accept_input", ts: 20.0, ent_name: "btn_case", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "entity_take_damage", ts: 30.0, inflictor_name: "pit_hurt", inflictor_class: "trigger_hurt" },
+      ],
+    });
+    assert.equal(cov.ok, false);
+    assert.equal(cov.uncoveredGuards.length, 1);
+    assert.equal(cov.uncoveredGuards[0].guardBreached, true);
+    assert.equal(cov.uncoveredSinks.length, 1);
+    assert.equal(cov.uncoveredSinks[0].targetname, "btn_case");
+  });
+
+  it("fails closed on truncated runtime trace and missing coordinates for anonymous triggers", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    const truncCov = reconcileIoCoverage(graph, {
+      truncated: true,
+      dropped: 42,
+      events: [
+        { kind: "accept_input", ts: 10.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 2 },
+        { kind: "accept_input", ts: 13.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "accept_input", ts: 13.1, ent_name: "main_door", ent_class: "func_door", input: "Open", activator_team: 3 },
+        { kind: "accept_input", ts: 20.0, ent_name: "btn_case", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "weapon_equip", ts: 20.2, weapon_class: "weapon_smg1" },
+        { kind: "entity_take_damage", ts: 30.0, inflictor_name: "pit_hurt", inflictor_class: "trigger_hurt" },
+      ],
+    });
+    assert.equal(truncCov.ok, false);
+    assert.equal(truncCov.summary.traceTruncated, true);
+    assert.equal(truncCov.summary.traceDropped, 42);
+
+    const tpVmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world { "id" "1" "classname" "worldspawn" ${makeBoxSolid(10, -512, -512, -32, 512, 512, 0)} }
+entity { "id" "301" "classname" "trigger_teleport" "target" "dest_a" ${makeBoxSolid(3010, 0, 0, 0, 64, 64, 64, "TOOLS/TOOLSTRIGGER")} }`;
+    const tpGraph = buildMapIoGraph(tpVmf, { mapName: "tp_anon" });
+    const noPosCov = reconcileIoCoverage(tpGraph, {
+      events: [{ kind: "player_teleport", ts: 5.0, ent_class: "trigger_teleport" }],
+    });
+    assert.equal(noPosCov.ok, false);
+    assert.equal(noPosCov.uncoveredEntries.length, 1);
+
+    const withPosCov = reconcileIoCoverage(tpGraph, {
+      events: [{ kind: "player_teleport", ts: 5.0, ent_class: "trigger_teleport", ent_pos: { x: 32, y: 32, z: 32 } }],
+    });
+    assert.equal(withPosCov.ok, true);
+  });
+
+  it("records explicit manual waivers separately without failing coverage", () => {
+    const graph = buildMapIoGraph(makeFixtureVmf(), { mapName: "fixture_map" });
+    const cov = reconcileIoCoverage(
+      graph,
+      {
+        events: [
+          { kind: "accept_input", ts: 10.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 2 },
+          { kind: "accept_input", ts: 13.0, ent_name: "btn_door", ent_class: "func_button", input: "Use", activator_team: 3 },
+          { kind: "accept_input", ts: 13.1, ent_name: "main_door", ent_class: "func_door", input: "Open", activator_team: 3 },
+          { kind: "entity_take_damage", ts: 30.0, inflictor_name: "pit_hurt", inflictor_class: "trigger_hurt" },
+        ],
+      },
+      [{ targetname: "btn_case", reason: "Requires manual multi-player secret sequence" }]
+    );
+    assert.equal(cov.ok, true);
+    assert.equal(cov.waivedEntries.length, 1);
+    assert.equal(cov.waivedEntries[0].targetname, "btn_case");
+  });
+
+  it("distinguishes anonymous func_button entries by world position (ent_pos)", () => {
+    const anonVmf = `versioninfo
+{
+  "editorversion" "400"
+  "formatversion" "100"
+}
+world
+{
+  "id" "1"
+  "classname" "worldspawn"
+  ${makeBoxSolid(10, -512, -512, -32, 512, 512, 0)}
+}
+entity
+{
+  "id" "201"
+  "classname" "func_button"
+  ${makeBoxSolid(2010, 0, 0, 40, 16, 16, 56)}
+  connections { "OnPressed" "door_a,Open,,0,-1" }
+}
+entity
+{
+  "id" "202"
+  "classname" "func_button"
+  ${makeBoxSolid(2020, 300, 0, 40, 316, 16, 56)}
+  connections { "OnPressed" "door_b,Open,,0,-1" }
+}
+entity
+{
+  "id" "203"
+  "classname" "func_door"
+  "targetname" "door_a"
+  ${makeBoxSolid(2030, 0, 100, 0, 32, 116, 96)}
+}
+entity
+{
+  "id" "204"
+  "classname" "func_door"
+  "targetname" "door_b"
+  ${makeBoxSolid(2040, 300, 100, 0, 332, 116, 96)}
+}
+`;
+    const g = buildMapIoGraph(anonVmf, { mapName: "anon_test" });
+    assert.equal(g.liveEntries.length, 2);
+    const covPartial = reconcileIoCoverage(g, {
+      events: [
+        { kind: "accept_input", ent_name: "", ent_class: "func_button", ent_pos: { x: 8, y: 8, z: 48 }, input: "Use" },
+        { kind: "accept_input", ent_name: "door_a", ent_class: "func_door", input: "Open" },
+      ],
+    });
+    assert.equal(covPartial.ok, false);
+    assert.equal(covPartial.uncoveredEntries.length, 1);
+    assert.equal(covPartial.uncoveredEntries[0].entryId, "202");
+  });
+
+  it("rejects control inputs (Disable/Lock) as player triggers, supports trigger_touch_attempt for filtered triggers, and does not truncate causal window on caller burst", () => {
+    const trigGuardVmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world { "id" "1" "classname" "worldspawn" ${makeBoxSolid(10, -512, -512, -32, 512, 512, 0)} }
+entity { "id" "400" "classname" "filter_activator_team" "targetname" "ct_only" "filterteam" "3" "Negated" "0" }
+entity {
+  "id" "401"
+  "classname" "trigger_teleport"
+  "targetname" "ct_tp"
+  "filtername" "ct_only"
+  "target" "dest_ct"
+  ${makeBoxSolid(4010, 0, 0, 0, 128, 128, 128, "TOOLS/TOOLSTRIGGER")}
+}
+entity {
+  "id" "402"
+  "classname" "func_button"
+  "targetname" "btn_locked"
+  ${makeBoxSolid(4020, 200, 0, 40, 216, 16, 56)}
+  connections { "OnPressed" "door_x,Open,,0,-1" }
+}
+entity { "id" "403" "classname" "func_door" "targetname" "door_x" ${makeBoxSolid(4030, 300, 0, 0, 316, 64, 96)} }`;
+    const g = buildMapIoGraph(trigGuardVmf, { mapName: "trig_guard" });
+
+    // Sending Lock/Disable to btn_locked MUST NOT count as player trigger
+    const ctrlOnly = reconcileIoCoverage(g, {
+      events: [
+        { kind: "accept_input", ts: 1.0, ent_name: "btn_locked", ent_class: "func_button", input: "Lock" },
+        { kind: "accept_input", ts: 1.1, ent_name: "door_x", ent_class: "func_door", input: "Open" },
+      ],
+    });
+    assert.equal(ctrlOnly.ok, false);
+    assert.ok(ctrlOnly.uncoveredEntries.some((e) => e.targetname === "btn_locked"));
+
+    // Filtered trigger_teleport + caller-tagged button Open burst
+    const full = reconcileIoCoverage(g, {
+      events: [
+        { kind: "trigger_touch_attempt", ts: 5.0, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 2 },
+        { kind: "trigger_touch_attempt", ts: 8.0, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 3 },
+        { kind: "player_teleport", ts: 8.1, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 3 },
+        { kind: "accept_input", ts: 10.0, ent_name: "btn_locked", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "accept_input", ts: 10.05, ent_name: "door_x", ent_class: "func_door", caller_name: "btn_locked", caller_class: "func_button", input: "Open", activator_team: 3 },
+      ],
+    });
+    assert.equal(full.ok, true);
+    assert.equal(full.summary.guardCoveragePct, 100);
+    assert.equal(full.summary.entrySinkReachPct, 100);
+
+    // Delayed same-team breach: rejected team=2 triggers at t=5.0, allowed team=3 triggers at t=5.4
+    // (cutting off immWin), then delayed breach for team=2 lands at t=6.0 -> must still catch guardBreached
+    const delayedBreach = reconcileIoCoverage(g, {
+      events: [
+        { kind: "trigger_touch_attempt", ts: 5.0, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 2 },
+        { kind: "trigger_touch_attempt", ts: 5.4, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 3 },
+        { kind: "player_teleport", ts: 5.5, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 3 },
+        { kind: "player_teleport", ts: 6.0, ent_name: "ct_tp", ent_class: "trigger_teleport", activator_team: 2 },
+        { kind: "accept_input", ts: 10.0, ent_name: "btn_locked", ent_class: "func_button", input: "Use", activator_team: 3 },
+        { kind: "accept_input", ts: 10.05, ent_name: "door_x", ent_class: "func_door", caller_name: "btn_locked", caller_class: "func_button", input: "Open", activator_team: 3 },
+      ],
+    });
+    assert.equal(delayedBreach.ok, false);
+    assert.equal(delayedBreach.uncoveredGuards.length, 1);
+    assert.equal(delayedBreach.uncoveredGuards[0].guardBreached, true);
+  });
+});
