@@ -2102,20 +2102,15 @@ export function mergeStaticFuncIllusionaries(vmfText, { cellSize = 1024 } = {}) 
     mergedGroups++;
     const keep = items[0];
     const extraSolids = [];
-    let sumX = keep.cx, sumY = keep.cy, sumZ = keep.cz;
     for (let i = 1; i < items.length; i++) {
       extraSolids.push(...items[i].solids);
-      sumX += items[i].cx; sumY += items[i].cy; sumZ += items[i].cz;
       edits.push({ start: items[i].block.start, end: items[i].block.end, replacement: "" });
       entitiesRemoved++;
     }
-    const avgX = Number((sumX / items.length).toFixed(2));
-    const avgY = Number((sumY / items.length).toFixed(2));
-    const avgZ = Number((sumZ / items.length).toFixed(2));
+    // Preserve the seed entity's original interior origin rather than averaging
+    // centroids across rooms (an averaged midpoint can fall into void and trigger
+    // a vbsp leak).
     let mergedBody = keep.block.body;
-    if (/"origin"\s+"[^"]+"/i.test(mergedBody)) {
-      mergedBody = mergedBody.replace(/"origin"\s+"[^"]+"/i, `"origin" "${avgX} ${avgY} ${avgZ}"`);
-    }
     const lastBrace = mergedBody.lastIndexOf("}");
     mergedBody = mergedBody.slice(0, lastBrace) + extraSolids.join("") + "\n" + mergedBody.slice(lastBrace);
     edits.push({ start: keep.block.start, end: keep.block.end, replacement: mergedBody });

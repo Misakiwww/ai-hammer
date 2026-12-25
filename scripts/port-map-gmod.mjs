@@ -21,7 +21,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { decompileBspToVmf } from "../src/source-bsp-decompile.mjs";
+import { bindInfoOverlaySidesInVmf, decompileBspToVmf } from "../src/source-bsp-decompile.mjs";
 import {
   auditAndRecoverMissingMapMaterials,
   auditAndRepairAudioDirectory,
@@ -37,7 +37,22 @@ import {
   upgradeCutoutVmtsToAlphaTest,
 } from "../src/source-porting-extensions.mjs";
 import { migrateVmfCompatibility } from "../src/source-compat-migrator.mjs";
-import { tuneLightmapScales } from "../src/map-root-optimizer.mjs";
+import {
+  applyFiveTierStaticPropPolicy,
+  buildMdlBboxMapFromDirs,
+  disableUnreachableDispCollision,
+  downgradeSafeDynamicProps,
+  nodrawHiddenDetailFaces,
+  optimizeDynamicLightsAndSpotlights,
+  optimizeUncontrolledSprites,
+  sanitizeServerCrashHazards,
+  tuneLightmapScales,
+} from "../src/map-root-optimizer.mjs";
+import { discoverSignVtfCandidates } from "../src/source-map-localization.mjs";
+import {
+  downscaleDxtVtfByMipStrip,
+  recompressUncompressedVtfToDxt,
+} from "../src/asset-vmt-vtf-lod.mjs";
 import {
   discoverArtifactsAndAnchors,
   generateRuntimeMapConfigLua,
@@ -57,7 +72,9 @@ function parseArgs(argv) {
     strictGate: true,
     optimizeDetail: true,
     optimizeFps: true,
-    tuneLightmap: false,
+    tuneLightmap: true,
+    optimizeAssets: true,
+    maxVtfDim: 1024,
   };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -77,6 +94,10 @@ function parseArgs(argv) {
     else if (a === "--optimize-fps") args.optimizeFps = true;
     else if (a === "--no-optimize-fps") args.optimizeFps = false;
     else if (a === "--tune-lightmap") args.tuneLightmap = true;
+    else if (a === "--no-tune-lightmap") args.tuneLightmap = false;
+    else if (a === "--optimize-assets") args.optimizeAssets = true;
+    else if (a === "--no-optimize-assets") args.optimizeAssets = false;
+    else if (a === "--max-vtf-dim") args.maxVtfDim = Math.max(256, Number(argv[++i]) || 1024);
   }
   return args;
 }
@@ -143,6 +164,61 @@ function downgradeAllVmtsInDir(assetsDir, availableResolver = null) {
   return { scanned, changed, strippedMissingBumps };
 }
 
+function collectVtfOptimizationExemptions(assetsDir, vmfText) {
+  const vmtExactSkip = new Set();
+  const signNoDownscale = new Set();
+  const matsRoot = path.join(assetsDir, "materials");
+
+  const normalizeVtfKey = (raw) => {
+    const clean = String(raw || "")
+      .trim()
+      .replaceAll("\\", "/")
+      .replace(/^\/+/, "")
+      .replace(/^materials\//i, "")
+      .replace(/\.vtf$/i, "")
+      .toLowerCase();
+    return clean ? `materials/${clean}.vtf` : null;
+  };
+
+  if (fs.existsSync(matsRoot)) {
+    const walkVmt = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) walkVmt(abs);
+        else if (e.name.toLowerCase().endsWith(".vmt")) {
+          const text = fs.readFileSync(abs, "utf8").replace(/\/\/[^\r\n]*/g, "");
+          const shaderM = text.match(/^\s*"?([a-zA-Z0-9_]+)"?/);
+          const shader = (shaderM ? shaderM[1] : "").toLowerCase();
+          const isProtectedShader = shader === "unlitgeneric" || shader === "sprite";
+          const isDecalOrHud = /["']?\$decal["']?\s+"?1"?/i.test(text) || /["']?\$hud["']?\s+/i.test(text);
+          if (isProtectedShader || isDecalOrHud) {
+            const baseM = text.match(/["']?\$basetexture["']?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/i);
+            const key = normalizeVtfKey(baseM ? (baseM[1] || baseM[2]) : "");
+            if (key) vmtExactSkip.add(key);
+          }
+          const lwM = text.match(/["']?\$lightwarptexture["']?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/i);
+          if (lwM) {
+            const key = normalizeVtfKey(lwM[1] || lwM[2]);
+            if (key) vmtExactSkip.add(key);
+          }
+        }
+      }
+    };
+    walkVmt(matsRoot);
+  }
+
+  try {
+    const signRes = discoverSignVtfCandidates(assetsDir, { vmfText });
+    for (const c of signRes?.candidates || []) {
+      if (c?.relPath) signNoDownscale.add(c.relPath.replaceAll("\\", "/").toLowerCase());
+    }
+  } catch {
+    // Non-fatal: continue with VMT & binary header exemptions
+  }
+
+  return { vmtExactSkip, signNoDownscale };
+}
+
 function main() {
   const args = parseArgs(process.argv);
   if (!args.mapDir || !args.mapName) {
@@ -205,15 +281,22 @@ function main() {
     matRecoverRes = { skipped: true, reason: err.message };
   }
 
-  // Stage 2: VMF compatibility migration (TOOLSGRENADECLIP, 66-tick IO, v_*->w_* weapon alignment, prop_static->prop_dynamic, nukeblank->sky_day01_01)
+  // Stage 2: VMF compatibility migration (TOOLSGRENADECLIP, 66-tick IO, v_*->w_* weapon alignment, keep ported v44-v48 models as prop_static to save edicts, nukeblank->sky_day01_01)
   const mig = migrateVmfCompatibility(vmfText, {
     targetBranch: "gmod-css",
     portedModels: modelPortRes?.portedModels || [],
+    promotePortedStaticPropsToDynamic: false,
     contentDirs: fs.existsSync(assetsDir) ? [assetsDir] : [],
   });
   let finalVmfText = mig.vmfText
     || mig.migratedVmf
     || (mig.bytes ? Buffer.from(mig.bytes).toString("utf8") : vmfText);
+  const ovBindRes = bindInfoOverlaySidesInVmf(finalVmfText);
+  if (ovBindRes.boundOverlays > 0) finalVmfText = ovBindRes.vmfText;
+
+  // Unconditional silent remediation of proven srcds crash & edict-exhaustion hazards
+  const crashHealRes = sanitizeServerCrashHazards(finalVmfText);
+  if (crashHealRes?.bytes) finalVmfText = Buffer.from(crashHealRes.bytes).toString("utf8");
 
   // Ensure skybox assets match the migrated skyname (avoids generating orphaned nukeblank*.vmt files)
   const skyRes = ensureSkyboxAssets({
@@ -233,6 +316,62 @@ function main() {
   const vtfRes = fs.existsSync(assetsDir)
     ? downgradeVtf75Directory(assetsDir, { dryRun: false })
     : { scanned: { totalVtf: 0, alreadyCompatible: 0 }, downgraded: [] };
+  let vtfOptRes = { scanned: 0, recompressed: 0, mipStripped: 0, bytesSaved: 0, skippedLutOrUi: 0, signsSameDimOnly: 0 };
+  if (args.optimizeAssets && fs.existsSync(path.join(assetsDir, "materials"))) {
+    const { vmtExactSkip, signNoDownscale } = collectVtfOptimizationExemptions(assetsDir, finalVmfText);
+    const walkVtf = (dir) => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, e.name);
+        if (e.isDirectory()) walkVtf(abs);
+        else if (e.name.toLowerCase().endsWith(".vtf")) {
+          vtfOptRes.scanned++;
+          const relLow = path.relative(assetsDir, abs).replaceAll("\\", "/").toLowerCase();
+          const orig = fs.readFileSync(abs);
+          let vtfWidth = 0;
+          let vtfHeight = 0;
+          let vtfDepth = 1;
+          if (orig.length >= 64 && orig.toString("ascii", 0, 4) === "VTF\0") {
+            const verMin = orig.readUInt32LE(8);
+            const hdrSize = orig.readUInt32LE(12);
+            vtfWidth = orig.readUInt16LE(16);
+            vtfHeight = orig.readUInt16LE(18);
+            vtfDepth = (verMin >= 2 && hdrSize >= 65 && orig.length >= 65) ? (orig.readUInt16LE(63) || 1) : 1;
+          }
+          // 1) Binary 1D/3D LUT (width<=16 || height<=16 || depth>1) or VMT $decal/$HUD/UnlitGeneric/Sprite UI
+          if ((vtfWidth > 0 && (vtfWidth <= 16 || vtfHeight <= 16)) || vtfDepth > 1 || vmtExactSkip.has(relLow)) {
+            vtfOptRes.skippedLutOrUi++;
+            continue;
+          }
+          // 2) Overlay & sign textures: never downscale (preserves BSP LUMP_TEXDATA alignment), allow same-dim lossless DXT recompress only
+          if (signNoDownscale.has(relLow)) {
+            vtfOptRes.signsSameDimOnly++;
+            const sameDimMax = Math.max(vtfWidth, vtfHeight, args.maxVtfDim);
+            const rec = recompressUncompressedVtfToDxt(orig, { maxDim: sameDimMax });
+            if (rec?.changed && rec.buffer && rec.buffer.length < orig.length) {
+              fs.writeFileSync(abs, rec.buffer);
+              vtfOptRes.recompressed++;
+              vtfOptRes.bytesSaved += orig.length - rec.buffer.length;
+            }
+            continue;
+          }
+          const rec = recompressUncompressedVtfToDxt(orig, { maxDim: args.maxVtfDim });
+          if (rec?.changed && rec.buffer && rec.buffer.length < orig.length) {
+            fs.writeFileSync(abs, rec.buffer);
+            vtfOptRes.recompressed++;
+            vtfOptRes.bytesSaved += orig.length - rec.buffer.length;
+            continue;
+          }
+          const mip = downscaleDxtVtfByMipStrip(orig, args.maxVtfDim);
+          if (mip?.changed && mip.buffer && mip.buffer.length < orig.length) {
+            fs.writeFileSync(abs, mip.buffer);
+            vtfOptRes.mipStripped++;
+            vtfOptRes.bytesSaved += orig.length - mip.buffer.length;
+          }
+        }
+      }
+    };
+    walkVtf(path.join(assetsDir, "materials"));
+  }
   const audioRes = fs.existsSync(assetsDir)
     ? auditAndRepairAudioDirectory(assetsDir, { dryRun: false })
     : { scanned: 0, issues: [], transcoded: [], failed: [] };
@@ -255,9 +394,30 @@ function main() {
   let fpsOptRes = null;
   if (args.optimizeFps || args.tuneLightmap) {
     let illu = null;
+    let nodrawRes = null;
+    let dynDownRes = null;
+    let fiveTierRes = null;
+    let spotlightRes = null;
+    let dispColRes = null;
+    let spriteRes = null;
     if (args.optimizeFps) {
       illu = mergeStaticFuncIllusionaries(finalVmfText, { cellSize: 1024 });
       if (illu?.vmfText) finalVmfText = illu.vmfText;
+      nodrawRes = nodrawHiddenDetailFaces(finalVmfText);
+      if (nodrawRes?.bytes) finalVmfText = Buffer.from(nodrawRes.bytes).toString("utf8");
+      dynDownRes = downgradeSafeDynamicProps(finalVmfText, {
+        contentDirs: fs.existsSync(assetsDir) ? [assetsDir] : [],
+      });
+      if (dynDownRes?.bytes) finalVmfText = Buffer.from(dynDownRes.bytes).toString("utf8");
+      const mdlBboxMap = fs.existsSync(assetsDir) ? buildMdlBboxMapFromDirs([assetsDir]) : new Map();
+      fiveTierRes = applyFiveTierStaticPropPolicy(finalVmfText, mdlBboxMap);
+      if (fiveTierRes?.bytes) finalVmfText = Buffer.from(fiveTierRes.bytes).toString("utf8");
+      spotlightRes = optimizeDynamicLightsAndSpotlights(finalVmfText);
+      if (spotlightRes?.bytes) finalVmfText = Buffer.from(spotlightRes.bytes).toString("utf8");
+      dispColRes = disableUnreachableDispCollision(finalVmfText);
+      if (dispColRes?.bytes) finalVmfText = Buffer.from(dispColRes.bytes).toString("utf8");
+      spriteRes = optimizeUncontrolledSprites(finalVmfText);
+      if (spriteRes?.bytes) finalVmfText = Buffer.from(spriteRes.bytes).toString("utf8");
     }
     let lm = null;
     let lmApplied = false;
@@ -272,9 +432,18 @@ function main() {
       }
     }
     fpsOptRes = {
+      crashHazardsHealed: crashHealRes?.stats?.totalRemediations ?? 0,
       mergedIllusionaryGroups: illu?.mergedGroups ?? 0,
       illusionariesRemoved: illu?.entitiesRemoved ?? 0,
+      nodrawHiddenFaces: nodrawRes?.stats?.nodrawedFaces ?? nodrawRes?.stats?.facesNodrawn ?? 0,
+      dynamicPropsDowngraded: dynDownRes?.stats?.converted ?? 0,
+      staticPropsFaded: fiveTierRes?.stats?.fadeAssigned ?? 0,
+      staticPropShadowsDisabled: fiveTierRes?.stats?.shadowsDisabled ?? 0,
+      spotlightsNoDynAdded: spotlightRes?.stats?.spotlightsNoDynAdded ?? 0,
+      displacementsCollisionStripped: dispColRes?.stats?.displacementsCollisionStripped ?? 0,
+      spritesOptimized: (spriteRes?.stats?.rendermode9Fixed ?? 0) + (spriteRes?.stats?.dedupedRemoved ?? 0),
       cutoutVmtsUpgraded: cutoutRes?.upgraded ?? 0,
+      vtfOptimized: vtfOptRes,
       lightmapOptimized: lmApplied,
       lightmapTunedFaces: lm?.stats?.totalFacesUpdated ?? 0,
     };
@@ -320,6 +489,7 @@ function main() {
     skybox: skyRes,
     materialRecovery: matRecoverRes,
     detailDemote: detailDemoteRes,
+    crashHazardsHealed: crashHealRes?.stats ?? null,
     fpsOpt: fpsOptRes,
     migrationStats: mig.stats || mig.summary || null,
     downgradeLedger: mig.downgradeLedger || mig.changes || [],

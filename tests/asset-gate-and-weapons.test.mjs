@@ -270,11 +270,42 @@ test("W2/W6: migrateVmfCompatibility promotes ported CS:GO prop_static models to
   ].join("\n") + "\n";
   const res = migrateVmfCompatibility(vmf, {
     portedModels: ["models/props/de_nuke/hr_nuke/nuke_office_desk/nuke_conference_table.mdl"],
+    promotePortedStaticPropsToDynamic: true,
   });
   const out = res.bytes.toString("utf8");
   assert.match(out, /"classname"\s+"prop_dynamic"/);
   assert.match(out, /nuke_conference_table\.mdl/);
   assert.equal(res.stats.modelsRemapped, 0);
+});
+
+test("migrateVmfCompatibility keeps ported prop_static intact by default while still converting scaled props", () => {
+  const vmf = [
+    'world { "id" "1" "classname" "worldspawn" }',
+    "entity",
+    "{",
+    '\t"id" "50"',
+    '\t"classname" "prop_static"',
+    '\t"model" "models/props/custom/crate.mdl"',
+    '\t"solid" "6"',
+    '\t"origin" "0 0 0"',
+    "}",
+    "entity",
+    "{",
+    '\t"id" "51"',
+    '\t"classname" "prop_static"',
+    '\t"model" "models/props/custom/crate.mdl"',
+    '\t"uniformscale" "2"',
+    '\t"origin" "64 0 0"',
+    "}",
+  ].join("\n") + "\n";
+  const res = migrateVmfCompatibility(vmf, {
+    portedModels: ["models/props/custom/crate.mdl"],
+  });
+  const out = res.bytes.toString("utf8");
+  assert.match(out, /"id" "50"[\s\S]*?"classname"\s+"prop_static"/);
+  assert.match(out, /"id" "51"[\s\S]*?"classname"\s+"prop_dynamic_override"/);
+  assert.equal(res.stats.scaledStaticPropsConverted, 1);
+  assert.equal(res.stats.classesRemapped, 1);
 });
 
 test("W6: normalizeCsgoSubTickIoWindows widens 10ms CS:GO bhop & Enable/Disable pulses for GMod 66-tick and normalizes filter Negated", () => {

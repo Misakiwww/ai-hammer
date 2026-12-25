@@ -197,9 +197,60 @@ function main() {
   }
 
   // Lighting integrity gate & factual entity telemetry (BEFORE LZMA compression!)
-  const audit = auditUncompressedBspLightingAndEntities(fs.readFileSync(rawBsp));
+  const rawBspBuf = fs.readFileSync(rawBsp);
+  const audit = auditUncompressedBspLightingAndEntities(rawBspBuf);
   if (!audit.ok) {
     throw new Error(`LIGHTING_INTEGRITY_GATE FAILED: ${JSON.stringify(audit.lighting)}`);
+  }
+
+  // Lightmap bloat self-check (advisory telemetry, never blocks compile)
+  const ldrBytes = audit.lighting.ldrBytes ?? Math.round((audit.lighting.ldrMB || 0) * 1048576);
+  const hdrBytes = audit.lighting.hdrBytes ?? Math.round((audit.lighting.hdrMB || 0) * 1048576);
+  const bytesPerLitFace = Math.round((ldrBytes + hdrBytes) / Math.max(1, audit.lighting.litFaces));
+  const totalLightmapMB = Number(((audit.lighting.ldrMB || 0) + (audit.lighting.hdrMB || 0)).toFixed(2));
+  const highDensityWarning = totalLightmapMB > 16 && bytesPerLitFace > 850;
+  const lightingTelemetry = {
+    ...audit.lighting,
+    ldrBytes,
+    hdrBytes,
+    bytesPerLitFace,
+    highDensityWarning,
+    ...(highDensityWarning ? {
+      suggestedTuning: {
+        largeFaceAreaThreshold: 16384,
+        targetLightmapScale: 32,
+        advice: "High lightmap byte density detected (>16 MB total & >850 B/litFace); consider tuning lightmapscale to 32 on non-focal faces with area >= 16384 u^2.",
+      },
+    } : {}),
+  };
+
+  // 0-Token Static Health Gate: catch invisible info_overlay (Lump 45 == 0) & empty brush entities (missing solid)
+  const vmfForCheck = fs.readFileSync(srcVmf, "utf8");
+  const vmfOverlayCount = (vmfForCheck.match(/"classname"\s+"info_overlay"/gi) || []).length;
+  const bspOverlayLumpBytes = rawBspBuf.readInt32LE(8 + 45 * 16 + 4);
+  const emptyBrushEntities = [];
+  const criticalBrushClasses = new Set([
+    "func_physbox", "func_physbox_multiplayer", "trigger_hurt", "trigger_teleport", "func_door", "func_door_rotating",
+  ]);
+  for (const block of vmfForCheck.split(/(?=\bentity\r?\n\{)/).slice(1)) {
+    const cm = block.match(/"classname"\s+"([^"]+)"/i);
+    if (!cm) continue;
+    const cls = cm[1].toLowerCase();
+    if (!criticalBrushClasses.has(cls)) continue;
+    if (!/\bsolid\r?\n\t*\{/.test(block)) {
+      const tn = (block.match(/"targetname"\s+"([^"]+)"/i) || [])[1] || "(unnamed)";
+      emptyBrushEntities.push({ classname: cls, targetname: tn });
+    }
+  }
+  const staticHealth = {
+    vmfOverlayCount,
+    bspOverlayLumpBytes,
+    overlayIntegrityOk: vmfOverlayCount < 5 || bspOverlayLumpBytes > 0,
+    emptyBrushEntityCount: emptyBrushEntities.length,
+    emptyBrushEntities: emptyBrushEntities.slice(0, 20),
+  };
+  if (!staticHealth.overlayIntegrityOk) {
+    throw new Error(`OVERLAY_LUMP_EMPTY_GATE_FAILED: VMF declares ${vmfOverlayCount} info_overlay entities but compiled BSP Lump 45 is 0 bytes (missing "sides" bindings).`);
   }
 
   // Prune CS:GO dead pakfile assets (.vhv/.dds/.nut/.kv/.nav/.ain) and pack + LZMA compress
@@ -238,7 +289,8 @@ function main() {
     prepareActions: prep.actions,
     leakSelfHeal,
     timings: { ...timings, totalSec: Number(((Date.now() - tAll) / 1000).toFixed(1)) },
-    lighting: audit.lighting,
+    lighting: lightingTelemetry,
+    staticHealth,
     entities: audit.entities,
     packing: {
       keptFiles: packScan.kept.length,

@@ -46,7 +46,6 @@ export const CSGO_ONLY_CLASSES = Object.freeze(new Set([
   "env_hudhint",
   "point_give_ammo",
   "vgui_movie_display",
-  "prop_dynamic_glow",
   "info_player_dz_safezone",
   "info_player_logo",
   "info_dz_terrorist_zone",
@@ -57,6 +56,7 @@ export const REMOVE_CLASSNAME_PREFIXES = Object.freeze(["point_dz_"]);
 
 export const ENTITY_CLASS_REMAP = Object.freeze({
   point_viewcontrol_multiplayer: "point_viewcontrol",
+  prop_dynamic_glow: "prop_dynamic",
 });
 
 export const CSGO_WEAPON_REMAP = Object.freeze({
@@ -833,6 +833,7 @@ export function migrateVmfCompatibility(vmfInput, {
   stripUnsupportedKeyvalues = true,
   stripDeadCsgoInputs = true,
   portedModels = null,
+  promotePortedStaticPropsToDynamic = false,
   modelBoxes = null,
   calibrateLighting = false,
   dryRun = false,
@@ -955,7 +956,7 @@ export function migrateVmfCompatibility(vmfInput, {
             });
             continue;
           }
-          if (cls === "prop_static" && portedSet.has(normEntModel)) {
+          if (promotePortedStaticPropsToDynamic && cls === "prop_static" && portedSet.has(normEntModel)) {
             const repl = origLine.replace(new RegExp(`"${clsPair.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), '"prop_dynamic"');
             edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
             stats.classesRemapped++;
@@ -1017,6 +1018,15 @@ export function migrateVmfCompatibility(vmfInput, {
           const repl = origLine.replace(/"uniformscale"/i, '"modelscale"');
           edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
           continue;
+        }
+        if (remapEntityClasses && cls === "prop_dynamic_glow" && kl === "rendercolor") {
+          const gcVal = (pm.get("glowcolor")?.value ?? "").trim();
+          const rcVal = child.value.trim();
+          if (gcVal && gcVal !== "255 255 255" && (!rcVal || rcVal === "255 255 255")) {
+            const repl = origLine.replace(new RegExp(`"${child.value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${gcVal}"`);
+            edits.push({ start: child.span[0], end: child.span[1], replacement: repl });
+            continue;
+          }
         }
 
         if (stripUnsupportedKeyvalues && CSGO_UNSUPPORTED_KEYVALUES.has(kl)) {

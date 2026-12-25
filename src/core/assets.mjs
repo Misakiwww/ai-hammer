@@ -33,6 +33,7 @@ import {
 } from "node:fs";
 import {delimiter, dirname, isAbsolute, join, relative, resolve, sep} from "node:path";
 import {deflateSync} from "node:zlib";
+import {getVtfImageDataRange} from "../formats/vtf.mjs";
 import {VmfError} from "../vmf-lossless.mjs";
 import {
   inspectSourceMdlHeader, locateAssetsInValveVpkR270
@@ -197,27 +198,42 @@ export const CLEAN_THRESHOLDS = Object.freeze({
 /* ------------------------------------------------------------------- VTF */
 
 const VTF_FORMATS = Object.freeze({
-  0: "RGBA8888", 13: "DXT1", 15: "DXT5"
+  0: "RGBA8888",
+  1: "ABGR8888",
+  2: "RGB888",
+  3: "BGR888",
+  11: "ARGB8888",
+  12: "BGRA8888",
+  13: "DXT1",
+  14: "DXT3",
+  15: "DXT5",
+  16: "BGRX8888",
+  20: "DXT1_ONEBITALPHA"
 });
 
+const VTF_UNCOMP_BPP = Object.freeze({
+  0: 4, 1: 4, 2: 3, 3: 3, 11: 4, 12: 4, 16: 4
+});
+
+const isDxtFormat = (format) => format === 13 || format === 14 || format === 15 || format === 20;
 const isPowerOfTwo = (n) => Number.isInteger(n) && n > 0 && (n & (n - 1)) === 0;
 
 /** Byte size of one image level for a supported format, using Valve's 4-px DXT clamp. */
 function levelBytes(format, width, height) {
-  if (format === 13) {
+  if (format === 13 || format === 20) {
     return Math.max(1, Math.ceil(Math.max(4, width) / 4)) *
       Math.max(1, Math.ceil(Math.max(4, height) / 4)) * 8;
   }
-  if (format === 15) {
+  if (format === 14 || format === 15) {
     return Math.max(1, Math.ceil(Math.max(4, width) / 4)) *
       Math.max(1, Math.ceil(Math.max(4, height) / 4)) * 16;
   }
-  return Math.max(1, width) * Math.max(1, height) * 4;
+  return Math.max(1, width) * Math.max(1, height) * (VTF_UNCOMP_BPP[format] || 4);
 }
 
 /** Level dimensions for a given format and mip index (DXT never drops below 4 px). */
 function levelSize(format, width, height, mip) {
-  const clamp = format === 13 || format === 15 ? 4 : 1;
+  const clamp = isDxtFormat(format) ? 4 : 1;
   return {
     width: Math.max(clamp, width >> mip),
     height: Math.max(clamp, height >> mip)
@@ -254,7 +270,10 @@ function dxtColorPalette(c0, c1, withAlpha) {
 }
 
 function decodeDxt(bytes, width, height, format) {
-  const blockBytes = format === 13 ? 8 : 16;
+  const isDxt1 = format === 13 || format === 20;
+  const isDxt3 = format === 14;
+  const isDxt5 = format === 15;
+  const blockBytes = isDxt1 ? 8 : 16;
   const blocksX = Math.max(1, Math.ceil(width / 4));
   const blocksY = Math.max(1, Math.ceil(height / 4));
   if (bytes.length < blocksX * blocksY * blockBytes) {
@@ -266,10 +285,13 @@ function decodeDxt(bytes, width, height, format) {
       const at = (by * blocksX + bx) * blockBytes;
       let colorAt = at;
       let alphaTable = null;
-      let alphaBits = 0;
-      if (format === 15) {
+      let alphaLo = 0;
+      let alphaHi = 0;
+      if (isDxt5) {
         const a0 = bytes[at], a1 = bytes[at + 1];
-        alphaBits = bytes.readUInt32LE(at + 2);
+        // Full 48-bit DXT5 alpha index table (two 24-bit halves so bottom-row cells never wrap 32-bit shifts)
+        alphaLo = bytes[at + 2] | (bytes[at + 3] << 8) | (bytes[at + 4] << 16);
+        alphaHi = bytes[at + 5] | (bytes[at + 6] << 8) | (bytes[at + 7] << 16);
         alphaTable = [a0, a1];
         if (a0 > a1) {
           for (let i = 1; i <= 6; i++) {
@@ -282,22 +304,37 @@ function decodeDxt(bytes, width, height, format) {
           alphaTable.push(0, 255);
         }
         colorAt = at + 8;
+      } else if (isDxt3) {
+        colorAt = at + 8;
       }
       const c0 = bytes.readUInt16LE(colorAt);
       const c1 = bytes.readUInt16LE(colorAt + 2);
       const bits = bytes.readUInt32LE(colorAt + 4);
-      const colors = dxtColorPalette(c0, c1, format === 15);
+      const colors = dxtColorPalette(c0, c1, isDxt3 || isDxt5);
       for (let y = 0; y < 4; y++) {
         for (let x = 0; x < 4; x++) {
           const px = bx * 4 + x, py = by * 4 + y;
           if (px >= width || py >= height) continue;
           const cell = y * 4 + x;
-          const color = colors[(bits >>> (cell * 2)) & 3];
+          const colorIdx = (bits >>> (cell * 2)) & 3;
+          const color = colors[colorIdx];
+          let a = (format === 20 && c0 <= c1 && colorIdx === 3) ? 0 : 255;
+          if (isDxt5) {
+            const bitPos = cell * 3;
+            const code = bitPos < 24
+              ? ((alphaLo >>> bitPos) & 7)
+              : ((alphaHi >>> (bitPos - 24)) & 7);
+            a = alphaTable[code];
+          } else if (isDxt3) {
+            const byteVal = bytes[at + (cell >> 1)];
+            const nibble = (cell & 1) ? (byteVal >> 4) : (byteVal & 0x0F);
+            a = (nibble << 4) | nibble;
+          }
           const outAt = (py * width + px) * 4;
           out[outAt] = color[0];
           out[outAt + 1] = color[1];
           out[outAt + 2] = color[2];
-          out[outAt + 3] = alphaTable ? alphaTable[(alphaBits >>> (cell * 3)) & 7] : 255;
+          out[outAt + 3] = a;
         }
       }
     }
@@ -305,14 +342,31 @@ function decodeDxt(bytes, width, height, format) {
   return out;
 }
 
+function decodeUncompressedToRgba(slice, width, height, format) {
+  if (format === 0) return Buffer.from(slice);
+  const bpp = VTF_UNCOMP_BPP[format];
+  const out = Buffer.alloc(width * height * 4);
+  for (let i = 0; i < width * height; i++) {
+    const s = i * bpp;
+    const o = i * 4;
+    let r = 0, g = 0, b = 0, a = 255;
+    if (format === 1) { a = slice[s]; b = slice[s + 1]; g = slice[s + 2]; r = slice[s + 3]; }
+    else if (format === 2) { r = slice[s]; g = slice[s + 1]; b = slice[s + 2]; }
+    else if (format === 3) { b = slice[s]; g = slice[s + 1]; r = slice[s + 2]; }
+    else if (format === 11) { a = slice[s]; r = slice[s + 1]; g = slice[s + 2]; b = slice[s + 3]; }
+    else if (format === 12) { b = slice[s]; g = slice[s + 1]; r = slice[s + 2]; a = slice[s + 3]; }
+    else if (format === 16) { b = slice[s]; g = slice[s + 1]; r = slice[s + 2]; a = 255; }
+    out[o] = r; out[o + 1] = g; out[o + 2] = b; out[o + 3] = a;
+  }
+  return out;
+}
+
 /**
- * Decode the top mip of a Source VTF (7.1 / 7.2, single frame, 2D).
- * Accepts the formats that actually occur in stock CS:S surface materials:
- * DXT1 (13), DXT5 (15) and uncompressed RGBA8888 (0, what `registerCustomMaterial`
- * writes). The declared mip chain must account for every byte in the file, which is
- * what stops a mis-sliced texture from silently producing wrong colours.
+ * Decode the top mip of a Source VTF (7.0..7.5, single frame, 2D) using `getVtfImageDataRange`
+ * as the single binary header/resource-directory parser. Supports DXT1/DXT1_1BIT/DXT3/DXT5
+ * and uncompressed RGBA/ABGR/RGB/BGR/ARGB/BGRA/BGRX formats.
  */
-export function decodeVtfTopMip(bytes) {
+export function decodeVtfTopMip(bytes, { allowAnimatedFirstFrame = false } = {}) {
   if (!Buffer.isBuffer(bytes) || bytes.length < 64) {
     fail("ASSET_VTF_HEADER", "Full VTF bytes required");
   }
@@ -325,44 +379,50 @@ export function decodeVtfTopMip(bytes) {
   const format = bytes.readInt32LE(52);
   const mipCount = bytes.readUInt8(56);
   const lowFormat = bytes.readInt32LE(57);
-  const lowWidth = bytes.readUInt8(61), lowHeight = bytes.readUInt8(62);
-  if (major !== 7 || (minor !== 1 && minor !== 2)) {
+  if (major !== 7 || minor > 5) {
     fail("ASSET_VTF_HEADER", `Unsupported VTF version ${major}.${minor}`);
   }
-  if (headerSize < 64 || headerSize > 256 || headerSize > bytes.length) {
+  if (headerSize < 64 || headerSize > 512 || headerSize > bytes.length) {
     fail("ASSET_VTF_HEADER", "Implausible VTF header size");
   }
   if (!VTF_FORMATS[format]) fail("ASSET_VTF_FORMAT", `Unsupported VTF image format ${format}`);
   if (!isPowerOfTwo(width) || !isPowerOfTwo(height) || width < 4 || height < 4 ||
-      width > 2048 || height > 2048) {
-    fail("ASSET_VTF_SIZE", "VTF dimensions must be power-of-two within 4..2048");
+      width > 4096 || height > 4096) {
+    fail("ASSET_VTF_SIZE", "VTF dimensions must be power-of-two within 4..4096");
   }
-  if (frames !== 1) fail("ASSET_VTF_ANIMATED", "Only single-frame 2D textures are decoded");
+  if (!allowAnimatedFirstFrame && frames !== 1) fail("ASSET_VTF_ANIMATED", "Only single-frame 2D textures are decoded");
+  if (frames < 1) fail("ASSET_VTF_ANIMATED", "Implausible VTF frame count");
   if (mipCount < 1 || mipCount > 16) fail("ASSET_VTF_MIPS", "Implausible VTF mip count");
-  const depth = minor >= 2 ? bytes.readUInt16LE(63) : 1;
+  const depth = (minor >= 2 && headerSize >= 65 && bytes.length >= 65) ? bytes.readUInt16LE(63) : 1;
   if (depth !== 0 && depth !== 1) fail("ASSET_VTF_VOLUME", "Only 2D textures are decoded");
 
-  const lowBytes = lowFormat === -1
-    ? 0
-    : levelBytes(lowFormat, Math.max(4, lowWidth), Math.max(4, lowHeight));
+  const range = getVtfImageDataRange(bytes, { allowAnimated: allowAnimatedFirstFrame });
+  if (!range) {
+    fail("ASSET_VTF_HEADER", `Unable to locate image data range in VTF ${major}.${minor}`);
+  }
+
   let chainBytes = 0;
   for (let mip = 0; mip < mipCount; mip++) {
     const level = levelSize(format, width, height, mip);
-    chainBytes += levelBytes(format, level.width, level.height);
+    chainBytes += levelBytes(format, level.width, level.height) * frames;
   }
-  const topOffset = headerSize + lowBytes;
-  if (topOffset + chainBytes !== bytes.length) {
+  const dataOffset = range.imageDataOffset;
+  const availableBytes = range.imageDataEnd - dataOffset;
+  if (minor <= 2 ? (dataOffset + chainBytes !== bytes.length) : (chainBytes > availableBytes)) {
     fail("ASSET_VTF_LAYOUT",
-      `Declared mip chain does not match file bytes (${topOffset + chainBytes} vs ${bytes.length})`);
+      `Declared mip chain does not match file bytes (${dataOffset + chainBytes} vs ${bytes.length})`);
   }
   const topBytes = levelBytes(format, width, height);
-  const rgba = format === 13 || format === 15
-    ? decodeDxt(bytes.subarray(topOffset, topOffset + topBytes), width, height, format)
-    : Buffer.from(bytes.subarray(topOffset, topOffset + topBytes));
+  // Source VTF stores mipmaps smallest -> largest; for animated VTFs each mip holds `frames` consecutive frames, so frame 0 of mip 0 starts at `topBytes * frames` before the end.
+  const topOffset = dataOffset + chainBytes - topBytes * frames;
+  const topSlice = bytes.subarray(topOffset, topOffset + topBytes);
+  const rgba = isDxtFormat(format)
+    ? decodeDxt(topSlice, width, height, format)
+    : decodeUncompressedToRgba(topSlice, width, height, format);
   return {
     major, minor, headerSize, width, height, flags, mipCount,
     format: VTF_FORMATS[format], formatCode: format,
-    hasAlphaFormat: format === 15 || format === 0,
+    hasAlphaFormat: format === 15 || format === 14 || format === 20 || format === 0 || format === 1 || format === 11 || format === 12,
     lowResPresent: lowFormat !== -1, topMipOffset: topOffset,
     pixelBytes: topBytes, rgba
   };

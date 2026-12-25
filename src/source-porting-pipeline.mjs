@@ -268,6 +268,8 @@ export function auditUncompressedBspLightingAndEntities(bspBuf) {
     lighting: {
       litFaces,
       unlitFaces,
+      ldrBytes: ldrLump.len,
+      hdrBytes: hdrLump.len,
       ldrMB: Number((ldrLump.len / 1048576).toFixed(2)),
       hdrMB: Number((hdrLump.len / 1048576).toFixed(2)),
       missingVmtUnlitCount: missingVmtUnlit.length,

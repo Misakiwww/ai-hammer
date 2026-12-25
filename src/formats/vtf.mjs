@@ -45,7 +45,7 @@ export function dxtLevelBytes(w, h, fmtId) {
  * Handles 64-byte VTF 7.0/7.1 headers, 80-byte VTF 7.2 headers, and VTF 7.3+ resource
  * directories (clamping `imageDataEnd` before any trailing non-inline resources).
  */
-export function getVtfImageDataRange(buf) {
+export function getVtfImageDataRange(buf, { allowAnimated = false } = {}) {
   const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf || []);
   if (b.length < 64 || b.toString("ascii", 0, 4) !== "VTF\0") return null;
   const verMaj = b.readUInt32LE(4);
@@ -61,7 +61,7 @@ export function getVtfImageDataRange(buf) {
   const lowW = b.readUInt8(61);
   const lowH = b.readUInt8(62);
   const depth = (verMin >= 2 && headerSize >= 65 && b.length >= 65) ? (b.readUInt16LE(63) || 1) : 1;
-  if (verMaj !== 7 || frames !== 1 || depth > 1 || (flags & 0x4000) !== 0) return null;
+  if (verMaj !== 7 || (!allowAnimated && frames !== 1) || depth > 1 || (flags & 0x4000) !== 0) return null;
   if (headerSize < 64 || headerSize > b.length) return null;
 
   let imageDataOffset = -1;

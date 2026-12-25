@@ -409,7 +409,8 @@ export function readBspStaticProps(buffer,lumps){
 }
 
 /** Extract LUMP_PAKFILE (Lump 40) ZIP entries with lowercase forward-slash paths. */
-export function extractBspPakfile(bytes,outDir=null){
+export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null}={}){
+ const filterSet=onlyPaths?new Set([...onlyPaths].map((p)=>String(p).replaceAll("\\","/").replace(/^\/+/,"").toLowerCase())):null;
  const buffer=Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes);
  if(buffer.length<1036||buffer.toString("ascii",0,4)!=="VBSP")
   throw new VmfError("BSP_DECOMPILE_BSP_MAGIC","Expected a VBSP header");
@@ -433,7 +434,7 @@ export function extractBspPakfile(bytes,outDir=null){
 
  // Fast single-process path when extracting to disk and the pakfile contains
  // PKWARE LZMA (method 14) entries produced by `bspzip -repack -compress`.
- if(absOut){
+ if(absOut&&!filterSet){
   let scan=cdOffset,hasMethod14=false;
   for(let i=0;i<totalEntries&&scan+46<=zip.length;i++){
    if(zip.readUInt32LE(scan)!==0x02014b50)break;
@@ -462,6 +463,7 @@ export function extractBspPakfile(bytes,outDir=null){
   cursor+=46+nameLen+extraLen+commentLen;
   const norm=rawName.replaceAll("\\","/").replace(/^\/+/,"").toLowerCase();
   if(!norm||norm.endsWith("/")||norm.includes(".."))continue;
+  if(filterSet&&!filterSet.has(norm))continue;
   if(localOff+30>zip.length||zip.readUInt32LE(localOff)!==0x04034b50)continue;
   const lhNameLen=zip.readUInt16LE(localOff+26);
   const lhExtraLen=zip.readUInt16LE(localOff+28);
@@ -1161,7 +1163,7 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  const pakInfo=extractPakDir?extractBspPakfile(buffer,extractPakDir):null;
  if(pakInfo?.warnings?.length)warnings.push(...pakInfo.warnings);
 
- const text=out.join("\n");
+ const text=bindInfoOverlaySidesInVmf(out.join("\n")).vmfText;
  const vmf=Buffer.from(text,"utf8");
  if(vmf.length>MAX_VMF_OUTPUT_BYTES)
   throw new VmfError("BSP_DECOMPILE_VMF_SIZE",`Decompiled VMF exceeds the ${MAX_VMF_OUTPUT_BYTES}-byte limit`);
@@ -1204,4 +1206,123 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
 
 function sha256(bytes){
  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/**
+ * Bind missing `"sides"` keyvalues on `info_overlay` entities to matching world / `func_detail`
+ * brush face IDs using exact plane normal + coplanar distance + world-space UV AABB overlap.
+ * Without `"sides"`, Source 1 `vbsp.exe` silently drops every `info_overlay` during compile.
+ */
+export function bindInfoOverlaySidesInVmf(vmfText, { maxPlaneDist = 4.0, aabbPad = 4.0 } = {}) {
+ if (typeof vmfText !== "string" || !vmfText.includes("info_overlay")) {
+  return { vmfText, totalOverlays: 0, boundOverlays: 0, alreadyBound: 0, totalSideBindings: 0 };
+ }
+ const sides = [];
+ const worldEnd = vmfText.search(/\r?\nentity\r?\n\{/);
+ const worldPart = worldEnd > 0 ? vmfText.slice(0, worldEnd) : vmfText;
+ const candidateChunks = [worldPart];
+ const entRe = /entity\r?\n\{[\s\S]*?\r?\n\}(?=\r?\n|$)/g;
+ // Collect func_detail chunks via lightweight block scan
+ const entSplits = vmfText.split(/(?=\bentity\r?\n\{)/);
+ for (let i = 1; i < entSplits.length; i++) {
+  if (/"classname"\s+"func_detail"/i.test(entSplits[i])) candidateChunks.push(entSplits[i]);
+ }
+ for (const chunk of candidateChunks) {
+  const solids = chunk.split(/\bsolid\r?\n\t*\{/).slice(1);
+  for (const s of solids) {
+   const pts = [...s.matchAll(/\((-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\)/g)]
+    .map((m) => [+m[1], +m[2], +m[3]]);
+   if (!pts.length) continue;
+   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+   for (const p of pts) {
+    if (p[0] < minX) minX = p[0]; if (p[0] > maxX) maxX = p[0];
+    if (p[1] < minY) minY = p[1]; if (p[1] > maxY) maxY = p[1];
+    if (p[2] < minZ) minZ = p[2]; if (p[2] > maxZ) maxZ = p[2];
+   }
+   const cx = (minX + maxX) * 0.5, cy = (minY + maxY) * 0.5, cz = (minZ + maxZ) * 0.5;
+   const sideBlocks = s.split(/\bside\r?\n\t*\{/).slice(1);
+   for (const sb of sideBlocks) {
+    const idm = sb.match(/"id"\s+"(\d+)"/);
+    const pm = sb.match(/"plane"\s+"\(([^)]+)\)\s+\(([^)]+)\)\s+\(([^)]+)\)"/);
+    if (!idm || !pm) continue;
+    const p1 = pm[1].trim().split(/\s+/).map(Number);
+    const p2 = pm[2].trim().split(/\s+/).map(Number);
+    const p3 = pm[3].trim().split(/\s+/).map(Number);
+    const ux = p2[0] - p1[0], uy = p2[1] - p1[1], uz = p2[2] - p1[2];
+    const vx = p3[0] - p1[0], vy = p3[1] - p1[1], vz = p3[2] - p1[2];
+    let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    const l = Math.hypot(nx, ny, nz);
+    if (l < 1e-6) continue;
+    nx /= l; ny /= l; nz /= l;
+    if (nx * (p1[0] - cx) + ny * (p1[1] - cy) + nz * (p1[2] - cz) < 0) {
+     nx = -nx; ny = -ny; nz = -nz;
+    }
+    const d = nx * p1[0] + ny * p1[1] + nz * p1[2];
+    sides.push({ id: idm[1], nx, ny, nz, d, minX, maxX, minY, maxY, minZ, maxZ });
+   }
+  }
+ }
+
+ let totalOverlays = 0, boundOverlays = 0, alreadyBound = 0, totalSideBindings = 0;
+ const outParts = [entSplits[0]];
+ for (let i = 1; i < entSplits.length; i++) {
+  const block = entSplits[i];
+  if (!/"classname"\s+"info_overlay"/i.test(block)) {
+   outParts.push(block);
+   continue;
+  }
+  totalOverlays++;
+  const existingSides = block.match(/"sides"\s+"([^"]*)"/i);
+  if (existingSides && existingSides[1].trim().length > 0) {
+   alreadyBound++;
+   outParts.push(block);
+   continue;
+  }
+  const ori = (block.match(/"BasisOrigin"\s+"([^"]+)"/i) || [])[1]?.trim().split(/\s+/).map(Number);
+  const bn = (block.match(/"BasisNormal"\s+"([^"]+)"/i) || [])[1]?.trim().split(/\s+/).map(Number);
+  const bu = (block.match(/"BasisU"\s+"([^"]+)"/i) || [])[1]?.trim().split(/\s+/).map(Number);
+  const bv = (block.match(/"BasisV"\s+"([^"]+)"/i) || [])[1]?.trim().split(/\s+/).map(Number);
+  if (!ori || !bn || ori.length < 3 || bn.length < 3) {
+   outParts.push(block);
+   continue;
+  }
+  const corners = [ori];
+  for (let k = 0; k < 4; k++) {
+   const uvm = block.match(new RegExp(`"uv${k}"\\s+"([^"]+)"`, "i"));
+   if (uvm && bu && bv && bu.length >= 3 && bv.length >= 3) {
+    const [u, v] = uvm[1].trim().split(/\s+/).map(Number);
+    if (Number.isFinite(u) && Number.isFinite(v)) {
+     corners.push([ori[0] + u * bu[0] + v * bv[0], ori[1] + u * bu[1] + v * bv[1], ori[2] + u * bu[2] + v * bv[2]]);
+    }
+   }
+  }
+  let oMinX = Infinity, oMaxX = -Infinity, oMinY = Infinity, oMaxY = -Infinity, oMinZ = Infinity, oMaxZ = -Infinity;
+  for (const p of corners) {
+   if (p[0] < oMinX) oMinX = p[0]; if (p[0] > oMaxX) oMaxX = p[0];
+   if (p[1] < oMinY) oMinY = p[1]; if (p[1] > oMaxY) oMaxY = p[1];
+   if (p[2] < oMinZ) oMinZ = p[2]; if (p[2] > oMaxZ) oMaxZ = p[2];
+  }
+  oMinX -= aabbPad; oMaxX += aabbPad; oMinY -= aabbPad; oMaxY += aabbPad; oMinZ -= aabbPad; oMaxZ += aabbPad;
+  const matched = [];
+  for (const s of sides) {
+   if (s.nx * bn[0] + s.ny * bn[1] + s.nz * bn[2] < 0.95) continue;
+   const dist = Math.abs(s.nx * ori[0] + s.ny * ori[1] + s.nz * ori[2] - s.d);
+   if (dist > maxPlaneDist) continue;
+   if (s.maxX < oMinX || s.minX > oMaxX || s.maxY < oMinY || s.minY > oMaxY || s.maxZ < oMinZ || s.minZ > oMaxZ) continue;
+   matched.push(s.id);
+   if (matched.length >= 64) break;
+  }
+  if (matched.length > 0) {
+   boundOverlays++;
+   totalSideBindings += matched.length;
+   const eol = block.includes("\r\n") ? "\r\n" : "\n";
+   const replaced = existingSides
+    ? block.replace(/"sides"\s+"[^"]*"/i, `"sides" "${matched.join(" ")}"`)
+    : block.replace(/("classname"\s+"info_overlay")/i, `$1${eol}\t"sides" "${matched.join(" ")}"`);
+   outParts.push(replaced);
+  } else {
+   outParts.push(block);
+  }
+ }
+ return { vmfText: outParts.join(""), totalOverlays, boundOverlays, alreadyBound, totalSideBindings };
 }
