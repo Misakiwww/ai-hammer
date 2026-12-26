@@ -1234,6 +1234,44 @@ entity
   assert.ok(out.includes('"models/weapons/w_rif_m4a1.mdl"'));
 });
 
+test("migrateVmfCompatibility strips high-count ammo_* from unnamed auto game_player_equip to prevent srcds deadlock", () => {
+  const vmf = `world { "id" "1" "classname" "worldspawn" }
+entity
+{
+\t"id" "35551"
+\t"classname" "game_player_equip"
+\t"spawnflags" "0"
+\t"weapon_knife" "1"
+\t"ammo_50AE" "50"
+\t"ammo_762mm" "50"
+\t"ammo_9mm" "1"
+}
+entity
+{
+\t"id" "35552"
+\t"classname" "game_player_equip"
+\t"targetname" "manual_ammo"
+\t"spawnflags" "0"
+\t"ammo_50AE" "50"
+}
+entity
+{
+\t"id" "35553"
+\t"classname" "game_player_equip"
+\t"spawnflags" "1"
+\t"ammo_50AE" "50"
+}
+`;
+  const res = migrateVmfCompatibility(vmf);
+  assert.equal(res.changed, true);
+  assert.equal(res.stats.autoEquipAmmoStripped, 2);
+  const out = res.bytes.toString("utf8");
+  assert.ok(out.includes('"weapon_knife" "1"'));
+  assert.ok(out.includes('"ammo_9mm" "1"'));
+  assert.equal((out.match(/"ammo_50AE"\s+"50"/g) || []).length, 2);
+  assert.ok(!out.includes('"ammo_762mm" "50"'));
+});
+
 test("generateGmodLuaBridge respects filter_activator_team and excludes weapon-parented trigger_hurt auras", () => {
   const vmf = `world { "id" "1" "classname" "worldspawn" }
 entity { "id" "2" "classname" "filter_activator_team" "targetname" "onlyct" "filterteam" "3" }

@@ -854,6 +854,7 @@ export function migrateVmfCompatibility(vmfInput, {
     weaponPlacementsCompensated: 0,
     constrainedWeaponsRecorded: 0,
     ammoRemapped: 0,
+    autoEquipAmmoStripped: 0,
     weaponsRemoved: 0,
     modelsRemapped: 0,
     keyvaluesStripped: 0,
@@ -1060,6 +1061,27 @@ export function migrateVmfCompatibility(vmfInput, {
         }
 
         if (cls === "game_player_equip") {
+          const spawnflags = Number.parseInt(String(pm.get("spawnflags")?.value ?? "0"), 10) || 0;
+          const isAutoEquip = !targetname && (spawnflags & 1) === 0;
+          const ammoCount = Number.parseFloat(String(child.value ?? ""));
+          // Unnamed auto-equip (spawnflags=0) carrying high-count ammo_* keys (e.g. ammo_*=50)
+          // triggers hundreds of GiveNamedItem calls per player Spawn() in GMod srcds and can
+          // deadlock the server main thread at 99.9% CPU.
+          if (stripUnsupportedKeyvalues && isAutoEquip && kl.startsWith("ammo_") && Number.isFinite(ammoCount) && ammoCount >= 10) {
+            let start = child.span[0];
+            let end = child.span[1];
+            while (start > ent.span[0] && (text[start - 1] === "\t" || text[start - 1] === " ")) start--;
+            while (end < ent.span[1] && (text[end] === "\r" || text[end] === "\n")) end++;
+            edits.push({ start, end, replacement: "" });
+            stats.autoEquipAmmoStripped++;
+            downgradeLedger.push({
+              kind: "auto_equip_high_ammo_stripped",
+              id,
+              key: child.key,
+              value: child.value,
+            });
+            continue;
+          }
           if (remapWeapons && Object.hasOwn(CSGO_WEAPON_REMAP, kl)) {
             const target = CSGO_WEAPON_REMAP[kl];
             const repl = origLine.replace(new RegExp(`"${child.key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`), `"${target}"`);
