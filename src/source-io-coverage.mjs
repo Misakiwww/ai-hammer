@@ -1288,6 +1288,33 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
   const uncoveredGuards = [];
   let totalGuardChecks = 0;
   let coveredGuardChecks = 0;
+  const guardById = new Map(guards.map((gg) => [gg.guardId, gg]));
+
+  function getEventTeam(ev) {
+    const raw = ev.kind === "entity_take_damage" ? (ev.targetTeam ?? ev.activatorTeam) : ev.activatorTeam;
+    if (raw === null || raw === undefined || raw === "") return null;
+    const n = Number(raw);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  // When two anonymous trigger_* volumes occupy the exact same space with complementary team filters
+  // (e.g. co-located Filter_T + Filter_CT teleport entryways), an implicit teleport/push/gravity event
+  // for `teamNum` belongs to the sibling guard that explicitly allows `teamNum`, not a breach of the
+  // sibling guard that rejects `teamNum`.
+  function isEventOwnedByColocatedAllowedSibling(entry, ev, teamNum) {
+    if (entry.targetname) return false;
+    if (ev.kind !== "player_teleport" && ev.kind !== "player_push" && ev.kind !== "player_gravity") return false;
+    return liveEntries.some((other) => {
+      if (other.entryId === entry.entryId) return false;
+      if (other.classname !== entry.classname) return false;
+      if (!other.guardId || other.guardId === entry.guardId) return false;
+      const og = guardById.get(other.guardId);
+      if (!og) return false;
+      const otherAllowsTeam = og.negated ? teamNum !== og.filterTeam : teamNum === og.filterTeam;
+      if (!otherAllowsTeam) return false;
+      return posNearGeometry(ev.entPos, other);
+    });
+  }
 
   for (const g of guards) {
     const guardedEntries = liveEntries.filter((e) => e.guardId === g.guardId);
@@ -1314,19 +1341,31 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
 
         if (isAllowedTeam) {
           const win = selectCausalWindowEvents(hitEv, entryHits[h + 1] || null, events, entry.maxDelaySec);
-          const propagated = (entry.sinks || []).some((s) => win.some((ev) => matchesSinkEvent(s, entry, ev)));
+          const propagated = (entry.sinks || []).some((s) =>
+            win.some((ev) => {
+              if (!matchesSinkEvent(s, entry, ev)) return false;
+              const evTeam = getEventTeam(ev);
+              return evTeam === null || evTeam === teamNum;
+            })
+          );
           if (propagated) sawAllowedPropagated = true;
         } else {
           // For rejected attempts, check both immediate window and delayed same-team breach across full delay window
           const immWin = selectCausalWindowEvents(hitEv, entryHits[h + 1] || null, events, entry.maxDelaySec);
           const fullWin = selectCausalWindowEvents(hitEv, null, events, entry.maxDelaySec, { ignoreNextCutoff: true });
-          const breachedImmediate = (entry.sinks || []).some((s) => immWin.some((ev) => matchesSinkEvent(s, entry, ev)));
+          const matchesOwnBreach = (s, ev) => {
+            if (!matchesSinkEvent(s, entry, ev)) return false;
+            const evTeam = getEventTeam(ev);
+            if (evTeam !== null && evTeam !== teamNum) return false;
+            if (isEventOwnedByColocatedAllowedSibling(entry, ev, teamNum)) return false;
+            return true;
+          };
+          const breachedImmediate = (entry.sinks || []).some((s) => immWin.some((ev) => matchesOwnBreach(s, ev)));
           const breachedDelayedSameTeam = (entry.sinks || []).some((s) =>
             fullWin.some((ev) => {
-              if (!matchesSinkEvent(s, entry, ev)) return false;
-              const evTeam = ev.kind === "entity_take_damage" ? (ev.targetTeam ?? ev.activatorTeam) : ev.activatorTeam;
-              return evTeam !== null && evTeam !== undefined && evTeam !== ""
-                && Number(evTeam) === teamNum;
+              if (!matchesOwnBreach(s, ev)) return false;
+              const evTeam = getEventTeam(ev);
+              return evTeam !== null && evTeam === teamNum;
             })
           );
           if (breachedImmediate || breachedDelayedSameTeam) {

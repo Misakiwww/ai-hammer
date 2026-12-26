@@ -403,4 +403,37 @@ entity { "id" "403" "classname" "func_door" "targetname" "door_x" ${makeBoxSolid
     assert.equal(delayedBreach.uncoveredGuards.length, 1);
     assert.equal(delayedBreach.uncoveredGuards[0].guardBreached, true);
   });
+
+  it("co-located anonymous team-split trigger_teleports attribute each teleport to its owning guard", () => {
+    const colocatedVmf = `
+entity { "id" "500" "classname" "filter_activator_team" "targetname" "Filter_T" "filterteam" "2" "Negated" "0" }
+entity { "id" "501" "classname" "filter_activator_team" "targetname" "Filter_CT" "filterteam" "3" "Negated" "0" }
+entity {
+  "id" "502"
+  "classname" "trigger_teleport"
+  "filtername" "Filter_T"
+  "target" "dest_t"
+  ${makeBoxSolid(5020, 0, 0, 0, 64, 64, 64, "TOOLS/TOOLSTRIGGER")}
+}
+entity {
+  "id" "503"
+  "classname" "trigger_teleport"
+  "filtername" "Filter_CT"
+  "target" "dest_ct"
+  ${makeBoxSolid(5030, 0, 0, 0, 64, 64, 64, "TOOLS/TOOLSTRIGGER")}
+}`;
+    const g = buildMapIoGraph(colocatedVmf, { mapName: "colocated_guards" });
+    const cov = reconcileIoCoverage(g, {
+      events: [
+        { kind: "trigger_touch_attempt", ts: 1.0, ent_class: "trigger_teleport", ent_pos: { x: 32, y: 32, z: 32 }, activator_team: 2 },
+        { kind: "player_teleport", ts: 1.05, ent_class: "trigger_teleport", ent_pos: { x: 32, y: 32, z: 32 }, activator_team: 2 },
+        { kind: "trigger_touch_attempt", ts: 3.5, ent_class: "trigger_teleport", ent_pos: { x: 32, y: 32, z: 32 }, activator_team: 3 },
+        { kind: "player_teleport", ts: 3.55, ent_class: "trigger_teleport", ent_pos: { x: 32, y: 32, z: 32 }, activator_team: 3 },
+      ],
+    });
+    assert.equal(cov.ok, true);
+    assert.equal(cov.summary.guardsTotal, 2);
+    assert.equal(cov.summary.guardsCovered, 2);
+    assert.equal(cov.uncoveredGuards.length, 0);
+  });
 });
