@@ -8,6 +8,24 @@ AIHammerRuntime = AIHammerRuntime or {}
 AIHammerRuntime.Configs = AIHammerRuntime.Configs or {}
 AIHammerRuntime.PendingConfigs = AIHammerRuntime.PendingConfigs or {}
 
+-- CS:GO BSPs rely on `logic_script` point entities as RunScriptCode / CallScriptFunction
+-- receivers, which do not exist natively in Garry's Mod. Registering a lightweight
+-- `base_point` carrier allows the engine to spawn every map's `logic_script` with its
+-- original targetname (0 networked edict overhead) and route I/O into AcceptInput hooks.
+if scripted_ents and isfunction(scripted_ents.Register) then
+    if not scripted_ents.GetStored or not scripted_ents.GetStored("logic_script") then
+        scripted_ents.Register({
+            Type = "point",
+            Base = "base_point",
+            KeyValue = function(self, key, value)
+                if string.lower(tostring(key or "")) == "targetname" and isfunction(self.SetName) then
+                    self:SetName(tostring(value or ""))
+                end
+            end,
+        }, "logic_script")
+    end
+end
+
 local ACTIVE_CONFIG = nil
 local SPEEDMOD_PLAYERS = {}
 local LAST_ATTACK2 = {}
@@ -19,6 +37,19 @@ local STRAFE_ACTIVE_UI = {}
 local STRAFE_LAST_LEFT = {}
 local STRAFE_LAST_RIGHT = {}
 local SCRIPT_PICK_POOLS = {}
+local SCRIPT_COUNTERS = {}
+local SCRIPT_ONCE_FLAGS = {}
+local SCRIPT_OWNERS = {}
+local SCRIPT_SAVED_MODELS = {}
+local SCRIPT_TIMERS = {}
+local SCRIPT_ENTITY_HP = {}
+
+local function clearScriptTimers()
+    for id, timerName in pairs(SCRIPT_TIMERS) do
+        timer.Remove(timerName)
+        SCRIPT_TIMERS[id] = nil
+    end
+end
 
 local function currentMap()
     return string.lower(game.GetMap() or "")
@@ -137,9 +168,22 @@ local function exitGameUiVehicle(ply, opts)
 
     if st.buttonName and st.buttonName ~= "" then
         local bname = st.buttonName
-        timer.Simple(0.05, function()
+        local delay = (st.entryKind == "trigger") and 2.0 or 0.05
+        local inpName = (st.entryKind == "trigger") and "Enable" or "Unlock"
+        timer.Simple(delay, function()
             for _, b in ipairs(ents.FindByName(bname)) do
-                if IsValid(b) then b:Fire("Unlock", "", 0) end
+                if IsValid(b) then b:Fire(inpName, "", 0) end
+            end
+        end)
+    end
+
+    if istable(st.hatchDoors) and #st.hatchDoors > 0 then
+        local doors = st.hatchDoors
+        timer.Simple(0.05, function()
+            for _, dname in ipairs(doors) do
+                for _, d in ipairs(ents.FindByName(dname)) do
+                    if IsValid(d) then d:Fire("Unlock", "", 0) end
+                end
             end
         end)
     end
@@ -274,16 +318,103 @@ local function entBelongsToVehicle(ent, vspec)
     if not IsValid(ent) or not istable(vspec) then return false end
     local pbLow = string.lower(vspec.physboxName or "")
     local dbLow = string.lower(vspec.driveButton or "")
+    local hatchSet = nil
+    if istable(vspec.hatchDoors) and #vspec.hatchDoors > 0 then
+        hatchSet = {}
+        for _, d in ipairs(vspec.hatchDoors) do hatchSet[string.lower(d)] = true end
+    end
     local cur = ent
     for _ = 1, 6 do
         if not IsValid(cur) then break end
         local n = string.lower(cur:GetName() or "")
-        if (pbLow ~= "" and n == pbLow) or (dbLow ~= "" and n == dbLow) then
+        if (pbLow ~= "" and n == pbLow) or (dbLow ~= "" and n == dbLow) or (hatchSet and hatchSet[n]) then
             return true
         end
         cur = cur:GetParent()
     end
     return false
+end
+
+local function enterGameUiVehicleDriver(ply, vspec)
+    if not IsValid(ply) or not ply:IsPlayer() or not ply:Alive() or not istable(vspec) then return false end
+    if VEHICLE_STATE[ply] then return false end
+    local now = CurTime()
+    local minCooldown = (vspec.entryKind == "trigger") and 1.2 or 0.35
+    if VEHICLE_LAST_USE[ply] and (now - VEHICLE_LAST_USE[ply]) < minCooldown then
+        return false
+    end
+
+    for otherPly, ost in pairs(VEHICLE_STATE) do
+        if IsValid(otherPly) and otherPly:Alive() then
+            if ost.kind == "drive" and ost.physboxName == vspec.physboxName then
+                return false
+            end
+        end
+    end
+
+    local physbox = ents.FindByName(vspec.physboxName)[1]
+    if not IsValid(physbox) then return false end
+
+    VEHICLE_LAST_USE[ply] = now
+    local savedWep = ply:GetActiveWeapon()
+    timer.Simple(0, function()
+        if IsValid(ply) and VEHICLE_STATE[ply] then
+            ply:SetActiveWeapon(NULL)
+        end
+    end)
+
+    local driveBtn = (vspec.driveButton ~= "" and ents.FindByName(vspec.driveButton)[1]) or nil
+    ply:SetParent(physbox)
+    local anchorOffset = nil
+    if vspec.entryKind == "trigger" then
+        anchorOffset = physbox:WorldToLocal(physbox:WorldSpaceCenter() + Vector(0, 0, -4))
+        ply:SetLocalPos(anchorOffset)
+    elseif IsValid(driveBtn) then
+        anchorOffset = physbox:WorldToLocal(driveBtn:WorldSpaceCenter())
+        ply:SetLocalPos(anchorOffset)
+    else
+        anchorOffset = ply:GetLocalPos()
+    end
+
+    if vspec.entryKind == "trigger" and IsValid(driveBtn) then
+        driveBtn:Fire("Disable", "", 0)
+    end
+    if istable(vspec.hatchDoors) then
+        for _, dname in ipairs(vspec.hatchDoors) do
+            for _, d in ipairs(ents.FindByName(dname)) do
+                if IsValid(d) then
+                    d:Fire("Close", "", 0)
+                    d:Fire("Lock", "", 0)
+                end
+            end
+        end
+    end
+
+    VEHICLE_STATE[ply] = {
+        kind = "drive",
+        physboxName = vspec.physboxName,
+        buttonName = vspec.driveButton,
+        entryKind = vspec.entryKind or "button",
+        hatchDoors = vspec.hatchDoors,
+        uiName = vspec.driveUi,
+        flightLift = vspec.flightLift == true,
+        anchorDriver = vspec.anchorDriver == true,
+        anchorOffset = anchorOffset,
+        enteredAt = now,
+        savedWeapon = savedWep,
+    }
+    if vspec.driveRelay and vspec.driveRelay ~= "" then
+        local relay = ents.FindByName(vspec.driveRelay)[1]
+        if IsValid(relay) then
+            relay:Fire("Trigger", "", 0, ply, ply)
+        end
+    elseif vspec.driveUi and vspec.driveUi ~= "" then
+        local ui = ents.FindByName(vspec.driveUi)[1]
+        if IsValid(ui) then
+            ui:Fire("Activate", "", 0, ply, ply)
+        end
+    end
+    return true
 end
 
 local function pickIntendedTurretSeat(ply, vspec)
@@ -342,6 +473,10 @@ hook.Add("FindUseEntity", "AIHammerRuntime_VehicleSeatRoute", function(ply, defa
     if not cfg or not istable(cfg.gameUiVehicles) then return end
 
     for _, vspec in pairs(cfg.gameUiVehicles) do
+        if vspec.entryKind == "trigger" and IsValid(defaultEnt) and not defaultEnt:IsWorld() and entBelongsToVehicle(defaultEnt, vspec) then
+            local pb = ents.FindByName(vspec.physboxName)[1]
+            if IsValid(pb) then return pb end
+        end
         if not istable(vspec.turrets) or #vspec.turrets == 0 then continue end
         if IsValid(defaultEnt) and not defaultEnt:IsWorld() and not entBelongsToVehicle(defaultEnt, vspec) then
             continue
@@ -358,6 +493,27 @@ hook.Add("FindUseEntity", "AIHammerRuntime_VehicleSeatRoute", function(ply, defa
             if not occupied then
                 return tBtn
             end
+        end
+    end
+end)
+
+-- Guarantee +use (E) enters/exits trigger-entered func_physbox vehicles even when the physbox lacks SF_PHYSBOX_GENERATE_USE_OUTPUT
+hook.Add("PlayerUse", "AIHammerRuntime_TriggerVehicleUse", function(ply, ent)
+    if not IsValid(ply) or not ply:IsPlayer() or not ply:Alive() or not IsValid(ent) then return end
+    local cfg = getActiveConfig()
+    if not cfg or not istable(cfg.gameUiVehicles) then return end
+    for _, vspec in pairs(cfg.gameUiVehicles) do
+        if vspec.entryKind == "trigger" and entBelongsToVehicle(ent, vspec) then
+            local cur = VEHICLE_STATE[ply]
+            if cur then
+                if cur.kind == "drive" and cur.physboxName == vspec.physboxName
+                    and (CurTime() - (cur.enteredAt or 0)) >= 0.35 then
+                    exitGameUiVehicle(ply)
+                end
+                return false
+            end
+            enterGameUiVehicleDriver(ply, vspec)
+            return false
         end
     end
 end)
@@ -442,6 +598,13 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                         end
                     end
                 end
+                if cls == "game_ui" and istable(vspec.blockLoopingUis) then
+                    for _, uiName in ipairs(vspec.blockLoopingUis) do
+                        if string.lower(uiName) == nm then
+                            return true
+                        end
+                    end
+                end
             end
         elseif inp == "use" and IsValid(activator) and activator:IsPlayer() and activator:Alive() then
             local matchedVehicle = nil
@@ -482,13 +645,12 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
 
             if matchedVehicle then
                 local now = CurTime()
-                if VEHICLE_LAST_USE[activator] and (now - VEHICLE_LAST_USE[activator]) < 0.35 then
-                    return true
-                end
-                VEHICLE_LAST_USE[activator] = now
-
                 local cur = VEHICLE_STATE[activator]
                 if cur then
+                    if VEHICLE_LAST_USE[activator] and (now - VEHICLE_LAST_USE[activator]) < 0.35 then
+                        return true
+                    end
+                    VEHICLE_LAST_USE[activator] = now
                     -- Pressing Use on own active vehicle/turret exits cleanly; pressing another seat is rejected (mutex)
                     if (matchedKind == "drive" and cur.kind == "drive" and cur.physboxName == matchedVehicle.physboxName)
                         or (matchedKind == "turret" and cur.kind == "turret" and cur.buttonName == matchedTurret.buttonName) then
@@ -497,11 +659,20 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                     return true
                 end
 
-                -- Reject entry if another live driver already occupies the same seat
+                if matchedKind == "drive" then
+                    enterGameUiVehicleDriver(activator, matchedVehicle)
+                    return true
+                end
+
+                if VEHICLE_LAST_USE[activator] and (now - VEHICLE_LAST_USE[activator]) < 0.35 then
+                    return true
+                end
+                VEHICLE_LAST_USE[activator] = now
+
+                -- Reject entry if another live driver already occupies the same turret seat
                 for otherPly, ost in pairs(VEHICLE_STATE) do
                     if IsValid(otherPly) and otherPly:Alive() then
-                        if (matchedKind == "drive" and ost.kind == "drive" and ost.physboxName == matchedVehicle.physboxName)
-                            or (matchedKind == "turret" and ost.kind == "turret" and ost.buttonName == matchedTurret.buttonName) then
+                        if ost.kind == "turret" and ost.buttonName == matchedTurret.buttonName then
                             return true
                         end
                     end
@@ -514,61 +685,24 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                     end
                 end)
 
-                if matchedKind == "turret" then
-                    VEHICLE_STATE[activator] = {
-                        kind = "turret",
-                        physboxName = matchedVehicle.physboxName,
-                        buttonName = matchedTurret.buttonName,
-                        uiName = matchedTurret.uiName,
-                        enteredAt = now,
-                        savedWeapon = savedWep,
-                    }
-                    if hitWasPhysbox then
-                        -- Manually activate turret UI + lock turret button when Use was intercepted on wrapping physbox
-                        local tUi = matchedTurret.uiName and ents.FindByName(matchedTurret.uiName)[1] or nil
-                        if IsValid(tUi) then tUi:Fire("Activate", "", 0, activator, activator) end
-                        local tBtn = matchedTurret.buttonName and ents.FindByName(matchedTurret.buttonName)[1] or nil
-                        if IsValid(tBtn) then tBtn:Fire("Lock", "", 0) end
-                        return true
-                    end
-                    -- Allow native func_button OnPressed to activate turret game_ui & lock button
-                    return
-                end
-
-                local physbox = ents.FindByName(matchedVehicle.physboxName)[1]
-                if not IsValid(physbox) then return true end
-                local driveBtn = (matchedVehicle.driveButton ~= "" and ents.FindByName(matchedVehicle.driveButton)[1]) or nil
-                activator:SetParent(physbox)
-                local anchorOffset = nil
-                if IsValid(driveBtn) then
-                    anchorOffset = physbox:WorldToLocal(driveBtn:WorldSpaceCenter())
-                    activator:SetLocalPos(anchorOffset)
-                else
-                    anchorOffset = activator:GetLocalPos()
-                end
                 VEHICLE_STATE[activator] = {
-                    kind = "drive",
+                    kind = "turret",
                     physboxName = matchedVehicle.physboxName,
-                    buttonName = matchedVehicle.driveButton,
-                    uiName = matchedVehicle.driveUi,
-                    flightLift = matchedVehicle.flightLift == true,
-                    anchorDriver = matchedVehicle.anchorDriver == true,
-                    anchorOffset = anchorOffset,
+                    buttonName = matchedTurret.buttonName,
+                    uiName = matchedTurret.uiName,
                     enteredAt = now,
                     savedWeapon = savedWep,
                 }
-                if matchedVehicle.driveRelay and matchedVehicle.driveRelay ~= "" then
-                    local relay = ents.FindByName(matchedVehicle.driveRelay)[1]
-                    if IsValid(relay) then
-                        relay:Fire("Trigger", "", 0, activator, activator)
-                    end
-                elseif matchedVehicle.driveUi and matchedVehicle.driveUi ~= "" then
-                    local ui = ents.FindByName(matchedVehicle.driveUi)[1]
-                    if IsValid(ui) then
-                        ui:Fire("Activate", "", 0, activator, activator)
-                    end
+                if hitWasPhysbox then
+                    -- Manually activate turret UI + lock turret button when Use was intercepted on wrapping physbox
+                    local tUi = matchedTurret.uiName and ents.FindByName(matchedTurret.uiName)[1] or nil
+                    if IsValid(tUi) then tUi:Fire("Activate", "", 0, activator, activator) end
+                    local tBtn = matchedTurret.buttonName and ents.FindByName(matchedTurret.buttonName)[1] or nil
+                    if IsValid(tBtn) then tBtn:Fire("Lock", "", 0) end
+                    return true
                 end
-                return true
+                -- Allow native func_button OnPressed to activate turret game_ui & lock button
+                return
             end
         end
     end
@@ -684,112 +818,201 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
     if inp == "runscriptcode" or inp == "callscriptfunction" then
         local raw = tostring(value or "")
         local fnName = string.match(raw, "^%s*([%w_%.]+)")
-        if fnName and istable(cfg.vscripts) then
-            local spec = cfg.vscripts[fnName]
-            if spec then
-                if spec.op == "add_health" and IsValid(activator) and activator:IsPlayer() then
-                    local arg = tonumber(string.match(raw, "%(([%-%d%.]+)%)")) or 50
-                    local newHp = activator:Health() + arg
-                    activator:SetHealth(newHp)
-                    if spec.setMaxHealth then activator:SetMaxHealth(newHp) end
-                    return true
-                elseif spec.op == "chat_all" then
-                    for _, p in ipairs(player.GetAll()) do
-                        if IsValid(p) then p:ChatPrint(tostring(spec.message or "")) end
-                    end
-                    return true
-                end
+        local rawArgs = {}
+        local argBlob = string.match(raw, "%(([^%)]*)%)")
+        if argBlob then
+            for token in string.gmatch(argBlob, "[^,]+") do
+                local trimmed = string.match(token, "^%s*(.-)%s*$")
+                trimmed = string.gsub(trimmed, "^['\"]", "")
+                trimmed = string.gsub(trimmed, "['\"]$", "")
+                if trimmed ~= "" then table.insert(rawArgs, trimmed) end
             end
         end
 
-        if fnName and istable(cfg.scriptedFunctions) then
-            local fnSpec = cfg.scriptedFunctions[fnName] or cfg.scriptedFunctions[string.lower(fnName)]
-            if istable(fnSpec) then
-                local actions = fnSpec.op and { fnSpec } or (istable(fnSpec.actions) and fnSpec.actions or fnSpec)
-                for _, act in ipairs(actions) do
-                    if not istable(act) then continue end
-                    local op = act.op
-                    local delay = tonumber(act.delay) or 0
-                    local runScriptAct = function()
-                        if op == "random_pick_fire" then
-                            local pool = {}
-                            if istable(act.targets) then
-                                for _, t in ipairs(act.targets) do table.insert(pool, tostring(t)) end
-                            elseif isstring(act.targetPattern) and act.targetPattern ~= "" then
-                                local seen = {}
-                                for _, e in ipairs(ents.FindByName(act.targetPattern)) do
-                                    if IsValid(e) then
-                                        local en = e:GetName() or ""
-                                        if en ~= "" and not seen[en] then
-                                            seen[en] = true
-                                            table.insert(pool, en)
-                                        end
+        local function substArgs(str)
+            local s = tostring(str or "")
+            s = string.gsub(s, "%$(%d+)", function(idx)
+                return tostring(rawArgs[tonumber(idx)] or "")
+            end)
+            return s
+        end
+
+        local function broadcastChat(msg)
+            if not isstring(msg) or msg == "" then return end
+            for _, p in ipairs(player.GetAll()) do
+                if IsValid(p) then p:ChatPrint(msg) end
+            end
+        end
+
+        local function runScriptActions(actions, actActivator, actCaller, actEnt)
+            if not istable(actions) then return end
+            for _, act in ipairs(actions) do
+                if not istable(act) then continue end
+                local op = act.op
+                local delay = tonumber(act.delay) or 0
+                local runScriptAct = function()
+                    if act.team ~= nil then
+                        if not IsValid(actActivator) or not actActivator:IsPlayer() or actActivator:Team() ~= act.team then
+                            return
+                        end
+                    end
+                    if isstring(act.onceKey) and act.onceKey ~= "" then
+                        if SCRIPT_ONCE_FLAGS[act.onceKey] then return end
+                        SCRIPT_ONCE_FLAGS[act.onceKey] = true
+                    end
+
+                    if op == "random_pick_fire" then
+                        local pool = {}
+                        if istable(act.targets) then
+                            for _, t in ipairs(act.targets) do table.insert(pool, tostring(t)) end
+                        elseif isstring(act.targetPattern) and act.targetPattern ~= "" then
+                            local seen = {}
+                            for _, e in ipairs(ents.FindByName(act.targetPattern)) do
+                                if IsValid(e) then
+                                    local en = e:GetName() or ""
+                                    if en ~= "" and not seen[en] then
+                                        seen[en] = true
+                                        table.insert(pool, en)
                                     end
                                 end
                             end
-                            local poolKey = act.poolKey and tostring(act.poolKey) or nil
-                            if poolKey and act.excludeUsed then
-                                SCRIPT_PICK_POOLS[poolKey] = SCRIPT_PICK_POOLS[poolKey] or {}
-                                local filtered = {}
-                                for _, t in ipairs(pool) do
-                                    if not SCRIPT_PICK_POOLS[poolKey][t] then table.insert(filtered, t) end
+                        end
+                        local poolKey = act.poolKey and tostring(act.poolKey) or nil
+                        if poolKey and act.excludeUsed then
+                            SCRIPT_PICK_POOLS[poolKey] = SCRIPT_PICK_POOLS[poolKey] or {}
+                            local filtered = {}
+                            for _, t in ipairs(pool) do
+                                if not SCRIPT_PICK_POOLS[poolKey][t] then table.insert(filtered, t) end
+                            end
+                            if #filtered == 0 then
+                                if istable(act.onExhausted) then
+                                    runScriptActions(act.onExhausted, actActivator, actCaller, actEnt)
                                 end
-                                if #filtered == 0 and act.resetWhenExhausted ~= false then
+                                if act.resetWhenExhausted ~= false then
                                     table.Empty(SCRIPT_PICK_POOLS[poolKey])
                                     filtered = pool
-                                end
-                                pool = filtered
-                            end
-                            local count = math.max(1, math.floor(tonumber(act.count) or 1))
-                            local stagger = tonumber(act.stagger) or 0
-                            local inpCmd = tostring(act.input or "Trigger")
-                            local paramStr = tostring(act.param or "")
-                            for idx = 1, math.min(count, #pool) do
-                                local pickIdx = math.random(1, #pool)
-                                local pickedName = pool[pickIdx]
-                                if act.unique ~= false then table.remove(pool, pickIdx) end
-                                if poolKey and act.excludeUsed then
-                                    SCRIPT_PICK_POOLS[poolKey] = SCRIPT_PICK_POOLS[poolKey] or {}
-                                    SCRIPT_PICK_POOLS[poolKey][pickedName] = true
-                                end
-                                local fireDelay = stagger * (idx - 1)
-                                for _, e in ipairs(ents.FindByName(pickedName)) do
-                                    if IsValid(e) then
-                                        e:Fire(inpCmd, paramStr, fireDelay, activator, caller)
-                                    end
-                                end
-                            end
-                        elseif op == "player_count_scaled_hp" then
-                            local aliveCount = 0
-                            for _, p in ipairs(player.GetAll()) do
-                                if IsValid(p) and p:Alive() then
-                                    if act.excludeBots and p:IsBot() then continue end
-                                    if act.team ~= nil and p:Team() ~= act.team then continue end
-                                    aliveCount = aliveCount + 1
-                                end
-                            end
-                            aliveCount = math.max(tonumber(act.minPlayers) or 1, aliveCount)
-                            local hp = math.floor((tonumber(act.base) or 0) + aliveCount * (tonumber(act.perPlayer) or 100))
-                            if act.min ~= nil then hp = math.max(tonumber(act.min) or hp, hp) end
-                            if act.max ~= nil then hp = math.min(tonumber(act.max) or hp, hp) end
-                            local tgtName = tostring(act.target or "!activator")
-                            local targets = (tgtName == "!activator" and IsValid(activator)) and { activator } or ents.FindByName(tgtName)
-                            for _, tEnt in ipairs(targets) do
-                                if not IsValid(tEnt) then continue end
-                                if tEnt:IsPlayer() then
-                                    tEnt:SetHealth(hp)
-                                    if act.setMaxHealth ~= false then tEnt:SetMaxHealth(hp) end
                                 else
-                                    tEnt:SetHealth(hp)
-                                    tEnt:Fire("SetHealth", tostring(hp), 0, activator, caller)
+                                    return
                                 end
                             end
-                        elseif op == "activator_model_swap" then
-                            local targetEnt = activator
+                            pool = filtered
+                        end
+                        local desiredCount = tonumber(act.count) or 1
+                        if isstring(act.countKey) and SCRIPT_COUNTERS[act.countKey] ~= nil then
+                            desiredCount = tonumber(SCRIPT_COUNTERS[act.countKey]) or desiredCount
+                        end
+                        local count = math.max(1, math.floor(desiredCount))
+                        local stagger = tonumber(act.stagger) or 0
+                        local inpCmd = tostring(act.input or "Trigger")
+                        local paramStr = substArgs(act.param or "")
+                        local preInp = isstring(act.preInput) and act.preInput or nil
+                        local preParam = substArgs(act.preParam or "")
+                        local inpDelay = tonumber(act.inputDelay) or 0
+                        for idx = 1, math.min(count, #pool) do
+                            local pickIdx = math.random(1, #pool)
+                            local pickedName = pool[pickIdx]
+                            if act.unique ~= false then table.remove(pool, pickIdx) end
+                            if poolKey and act.excludeUsed then
+                                SCRIPT_PICK_POOLS[poolKey] = SCRIPT_PICK_POOLS[poolKey] or {}
+                                SCRIPT_PICK_POOLS[poolKey][pickedName] = true
+                            end
+                            local fireDelay = stagger * (idx - 1)
+                            for _, e in ipairs(ents.FindByName(pickedName)) do
+                                if IsValid(e) then
+                                    if preInp then
+                                        e:Fire(preInp, preParam, fireDelay, actActivator, actCaller)
+                                    end
+                                    e:Fire(inpCmd, paramStr, fireDelay + inpDelay, actActivator, actCaller)
+                                end
+                            end
+                        end
+                        if poolKey and act.excludeUsed and istable(act.onExhausted) then
+                            local usedCount = 0
+                            for _ in pairs(SCRIPT_PICK_POOLS[poolKey] or {}) do usedCount = usedCount + 1 end
+                            local limit = tonumber(act.exhaustedAfter)
+                            if limit and usedCount >= limit then
+                                runScriptActions(act.onExhausted, actActivator, actCaller, actEnt)
+                            end
+                        end
+                    elseif op == "reset_pick_pool" then
+                        local poolKey = tostring(act.poolKey or "")
+                        if poolKey ~= "" then
+                            SCRIPT_PICK_POOLS[poolKey] = {}
+                        end
+                    elseif op == "player_count_scaled_hp" then
+                        local aliveCount = 0
+                        for _, p in ipairs(player.GetAll()) do
+                            if IsValid(p) and p:Alive() then
+                                if act.excludeBots and p:IsBot() then continue end
+                                if act.team ~= nil and p:Team() ~= act.team then continue end
+                                aliveCount = aliveCount + 1
+                            end
+                        end
+                        aliveCount = math.max(tonumber(act.minPlayers) or 1, aliveCount)
+                        local hp = math.floor((tonumber(act.base) or 0) + aliveCount * (tonumber(act.perPlayer) or 100))
+                        if act.min ~= nil then hp = math.max(tonumber(act.min) or hp, hp) end
+                        if act.max ~= nil then hp = math.min(tonumber(act.max) or hp, hp) end
+                        local tgtName = tostring(act.target or "!activator")
+                        local targets = (tgtName == "!activator" and IsValid(actActivator)) and { actActivator } or ents.FindByName(tgtName)
+                        for _, tEnt in ipairs(targets) do
+                            if not IsValid(tEnt) then continue end
+                            if tEnt:IsPlayer() then
+                                tEnt:SetHealth(hp)
+                                if act.setMaxHealth ~= false then tEnt:SetMaxHealth(hp) end
+                            else
+                                tEnt:SetHealth(hp)
+                                tEnt:Fire("SetHealth", tostring(hp), 0, actActivator, actCaller)
+                            end
+                        end
+                    elseif op == "player_health_adjust" then
+                        if IsValid(actActivator) and actActivator:IsPlayer() then
+                            local mode = tostring(act.mode or "set_both")
+                            local curHp = actActivator:Health()
+                            local curMax = actActivator:GetMaxHealth()
+                            local argVal = tonumber(rawArgs[tonumber(act.argIndex) or 1])
+                            local val = tonumber(act.value) or argVal or 100
+                            if mode == "add_max_delta" then
+                                local delta = argVal or tonumber(act.value) or 0
+                                actActivator:SetMaxHealth(math.max(1, curMax + delta))
+                            elseif mode == "add_max_if_lower" then
+                                local targetMax = val
+                                if act.min ~= nil then targetMax = math.max(tonumber(act.min), targetMax) end
+                                if act.max ~= nil then targetMax = math.min(tonumber(act.max), targetMax) end
+                                if curHp >= targetMax then
+                                    actActivator:SetMaxHealth(curHp)
+                                else
+                                    actActivator:SetMaxHealth(targetMax)
+                                end
+                            elseif mode == "set_both" then
+                                actActivator:SetMaxHealth(math.max(curMax, val))
+                                actActivator:SetHealth(val)
+                            end
+                        end
+                    elseif op == "activator_model_swap" then
+                        local saveKey = isstring(act.saveAs) and act.saveAs or nil
+                        local restoreKey = isstring(act.restoreFrom) and act.restoreFrom or nil
+                        if restoreKey then
+                            local saved = SCRIPT_SAVED_MODELS[restoreKey]
+                            if saved and IsValid(saved.ent) then
+                                local restoreMdl = act.fallbackModel or saved.model
+                                if isstring(restoreMdl) and restoreMdl ~= "" then
+                                    util.PrecacheModel(restoreMdl)
+                                    saved.ent:SetModel(restoreMdl)
+                                end
+                            end
+                            SCRIPT_SAVED_MODELS[restoreKey] = nil
+                        else
+                            local targetEnt = actActivator
                             if isstring(act.target) and act.target ~= "" and act.target ~= "!activator" then
                                 targetEnt = ents.FindByName(act.target)[1]
                             end
                             if IsValid(targetEnt) then
+                                if saveKey then
+                                    SCRIPT_SAVED_MODELS[saveKey] = {
+                                        ent = targetEnt,
+                                        model = targetEnt:GetModel() or "",
+                                    }
+                                end
                                 local mdl = act.model
                                 if not mdl and istable(act.models) and #act.models > 0 then
                                     mdl = act.models[math.random(1, #act.models)]
@@ -806,39 +1029,331 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                                     targetEnt:SetColor(Color(act.color[1] or 255, act.color[2] or 255, act.color[3] or 255, act.color[4] or 255))
                                 end
                             end
-                        elseif op == "delayed_fire_wildcard" then
-                            local tgt = tostring(act.target or "")
-                            local inpCmd = tostring(act.input or "Trigger")
-                            local paramStr = tostring(act.param or "")
-                            local stagger = tonumber(act.stagger) or 0
-                            if tgt ~= "" then
-                                local matched = ents.FindByName(tgt)
-                                for idx, e in ipairs(matched) do
-                                    if IsValid(e) then
-                                        e:Fire(inpCmd, paramStr, stagger * (idx - 1), activator, caller)
+                        end
+                    elseif op == "explode_at_caller" then
+                        local srcEnt = (act.useSelf and IsValid(actEnt)) and actEnt or (IsValid(actCaller) and actCaller or actEnt)
+                        if IsValid(srcEnt) then
+                            local pos = srcEnt:GetPos()
+                            local exp = ents.Create("env_explosion")
+                            if IsValid(exp) then
+                                exp:SetPos(pos)
+                                exp:SetKeyValue("iMagnitude", tostring(tonumber(act.magnitude) or 500))
+                                exp:SetKeyValue("iRadiusOverride", tostring(tonumber(act.radius) or 300))
+                                if act.spawnflags ~= nil then
+                                    exp:SetKeyValue("spawnflags", tostring(act.spawnflags))
+                                end
+                                exp:Spawn()
+                                exp:Activate()
+                                exp:Fire("Explode", "", 0, IsValid(actActivator) and actActivator or exp, srcEnt)
+                                exp:Fire("Kill", "", 0.5)
+                            end
+                            local ed = EffectData()
+                            ed:SetOrigin(pos)
+                            util.Effect("Explosion", ed, true, true)
+                            if act.killTarget ~= false then
+                                srcEnt:Fire("Kill", "", tonumber(act.killDelay) or 0.05)
+                            end
+                        end
+                    elseif op == "owner_guard_explode" then
+                        local key = tostring(act.key or "")
+                        if key ~= "" then
+                            if act.action == "claim" and IsValid(actActivator) and actActivator:IsPlayer() then
+                                if not IsValid(SCRIPT_OWNERS[key]) then
+                                    SCRIPT_OWNERS[key] = actActivator
+                                end
+                            elseif act.action == "check" then
+                                local orig = SCRIPT_OWNERS[key]
+                                if IsValid(orig) and IsValid(actActivator) and actActivator ~= orig then
+                                    local pos = actActivator:GetPos()
+                                    util.BlastDamage(orig, orig, pos, tonumber(act.radius) or 50, tonumber(act.magnitude) or 99999)
+                                    local ed = EffectData()
+                                    ed:SetOrigin(pos)
+                                    util.Effect("Explosion", ed, true, true)
+                                end
+                            end
+                        end
+                    elseif op == "spawn_maker_in_zones" then
+                        local zones = act.zones
+                        local makerName = tostring(act.maker or "")
+                        if istable(zones) and #zones > 0 and makerName ~= "" then
+                            local z = zones[math.random(1, #zones)]
+                            if istable(z) and istable(z.min) and istable(z.max) then
+                                local sx = math.min(z.min[1], z.max[1]) + math.random() * math.abs(z.max[1] - z.min[1])
+                                local sy = math.min(z.min[2], z.max[2]) + math.random() * math.abs(z.max[2] - z.min[2])
+                                local sz = math.min(z.min[3], z.max[3]) + math.random() * math.abs(z.max[3] - z.min[3])
+                                local pos = Vector(sx, sy, sz)
+                                local maker = ents.FindByName(makerName)[1]
+                                if IsValid(maker) then
+                                    maker:SetPos(pos)
+                                    timer.Simple(0.02, function()
+                                        if IsValid(maker) then
+                                            maker:Fire("ForceSpawn", "", 0, actActivator, actCaller)
+                                        end
+                                    end)
+                                end
+                                for _, rName in ipairs(act.relocateTargets or {}) do
+                                    for _, rEnt in ipairs(ents.FindByName(tostring(rName))) do
+                                        if IsValid(rEnt) then rEnt:SetPos(pos) end
+                                    end
+                                end
+                                if istable(act.onSpawned) then
+                                    runScriptActions(act.onSpawned, actActivator, actCaller, actEnt)
+                                end
+                            end
+                        end
+                    elseif op == "counter_op" then
+                        local key = tostring(act.key or "")
+                        if key ~= "" then
+                            if SCRIPT_COUNTERS[key] == nil then
+                                SCRIPT_COUNTERS[key] = tonumber(act.initial) or 0
+                            end
+                            local cop = tostring(act.mode or "inc")
+                            local delta = tonumber(act.delta) or 1
+                            if cop == "set" then
+                                SCRIPT_COUNTERS[key] = tonumber(act.value) or 0
+                            elseif cop == "inc" then
+                                SCRIPT_COUNTERS[key] = SCRIPT_COUNTERS[key] + delta
+                            elseif cop == "dec" then
+                                SCRIPT_COUNTERS[key] = SCRIPT_COUNTERS[key] - delta
+                            elseif cop == "reset" then
+                                SCRIPT_COUNTERS[key] = tonumber(act.value) or tonumber(act.initial) or 0
+                            end
+                            local curVal = SCRIPT_COUNTERS[key]
+                            local wrapped = false
+                            if act.min ~= nil and curVal < tonumber(act.min) then
+                                if act.wrapTo ~= nil then
+                                    SCRIPT_COUNTERS[key] = tonumber(act.wrapTo)
+                                    curVal = SCRIPT_COUNTERS[key]
+                                    wrapped = true
+                                else
+                                    SCRIPT_COUNTERS[key] = tonumber(act.min)
+                                    curVal = SCRIPT_COUNTERS[key]
+                                end
+                            end
+                            if act.max ~= nil and curVal > tonumber(act.max) then
+                                if act.wrapTo ~= nil then
+                                    SCRIPT_COUNTERS[key] = tonumber(act.wrapTo)
+                                    curVal = SCRIPT_COUNTERS[key]
+                                    wrapped = true
+                                else
+                                    SCRIPT_COUNTERS[key] = tonumber(act.max)
+                                    curVal = SCRIPT_COUNTERS[key]
+                                end
+                            end
+                            if isstring(act.updateTarget) and act.updateTarget ~= "" then
+                                local tpl = tostring(act.updateParamTemplate or "$val")
+                                local param = string.gsub(tpl, "%$val", tostring(curVal))
+                                local updInp = tostring(act.updateInput or "AddOutput")
+                                for _, uEnt in ipairs(ents.FindByName(act.updateTarget)) do
+                                    if IsValid(uEnt) then
+                                        uEnt:Fire(updInp, param, 0, actActivator, actCaller)
                                     end
                                 end
                             end
-                            if isstring(act.chatMessage) and act.chatMessage ~= "" then
-                                for _, p in ipairs(player.GetAll()) do
-                                    if IsValid(p) then p:ChatPrint(act.chatMessage) end
+                            if wrapped and istable(act.onWrap) then
+                                runScriptActions(act.onWrap, actActivator, actCaller, actEnt)
+                            end
+                            if act.threshold ~= nil then
+                                local hit = (act.compare == "lt") and (curVal < tonumber(act.threshold))
+                                    or (act.compare == "lte") and (curVal <= tonumber(act.threshold))
+                                    or (act.compare == "gt") and (curVal > tonumber(act.threshold))
+                                    or (curVal >= tonumber(act.threshold))
+                                if hit then
+                                    local fireKey = isstring(act.fireOnceKey) and act.fireOnceKey or nil
+                                    if not fireKey or not SCRIPT_ONCE_FLAGS[fireKey] then
+                                        if fireKey then SCRIPT_ONCE_FLAGS[fireKey] = true end
+                                        if istable(act.onThreshold) then
+                                            runScriptActions(act.onThreshold, actActivator, actCaller, actEnt)
+                                        end
+                                    end
+                                elseif istable(act.onBelow) then
+                                    runScriptActions(act.onBelow, actActivator, actCaller, actEnt)
                                 end
                             end
-                        elseif op == "chat_all" then
-                            for _, p in ipairs(player.GetAll()) do
-                                if IsValid(p) then p:ChatPrint(tostring(act.message or "")) end
+                        end
+                    elseif op == "clear_once_flag" then
+                        local fk = tostring(act.key or "")
+                        if fk ~= "" then SCRIPT_ONCE_FLAGS[fk] = nil end
+                    elseif op == "worldtext_countdown" then
+                        local id = tostring(act.id or "default")
+                        local timerName = "AIHammerRuntime_CD_" .. id
+                        local mode = tostring(act.mode or "start")
+                        if mode == "stop" then
+                            timer.Remove(timerName)
+                            SCRIPT_TIMERS[id] = nil
+                            if isstring(act.target) and act.target ~= "" then
+                                for _, tEnt in ipairs(ents.FindByName(act.target)) do
+                                    if IsValid(tEnt) then
+                                        tEnt:Fire("AddOutput", "message " .. tostring(act.stopText or ""), 0)
+                                    end
+                                end
+                            end
+                            if istable(act.onStop) then
+                                runScriptActions(act.onStop, actActivator, actCaller, actEnt)
                             end
                         else
-                            executeAction(act, activator)
+                            timer.Remove(timerName)
+                            local dur = tonumber(act.duration) or tonumber(rawArgs[tonumber(act.durationArgIndex) or 1]) or 10
+                            dur = math.max(1, math.floor(dur))
+                            local rem = dur
+                            SCRIPT_TIMERS[id] = timerName
+                            local targetName = tostring(act.target or "")
+                            local prefix = tostring(act.prefix or "")
+                            local suffix = tostring(act.suffix or "s")
+                            local function updateWt(val)
+                                if targetName == "" then return end
+                                for _, tEnt in ipairs(ents.FindByName(targetName)) do
+                                    if IsValid(tEnt) then
+                                        tEnt:Fire("AddOutput", "Message " .. prefix .. tostring(val) .. suffix, 0)
+                                        if istable(act.colorRules) then
+                                            for _, rule in ipairs(act.colorRules) do
+                                                if val <= (tonumber(rule.lte) or 0) then
+                                                    tEnt:Fire("AddOutput", "Color " .. tostring(rule.color), 0)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                            if istable(act.onStart) then
+                                runScriptActions(act.onStart, actActivator, actCaller, actEnt)
+                            end
+                            updateWt(rem)
+                            timer.Create(timerName, 1, dur, function()
+                                rem = rem - 1
+                                if rem <= 0 then
+                                    SCRIPT_TIMERS[id] = nil
+                                    timer.Remove(timerName)
+                                    if istable(act.onComplete) then
+                                        runScriptActions(act.onComplete, actActivator, actCaller, actEnt)
+                                    end
+                                else
+                                    updateWt(rem)
+                                end
+                            end)
                         end
-                    end
-                    if delay > 0 then
-                        timer.Simple(delay, runScriptAct)
+                    elseif op == "entity_hp_pool" then
+                        local key = tostring(act.key or "")
+                        local targetName = tostring(act.target or "")
+                        if key ~= "" then
+                            if act.mode == "init" then
+                                local hp = tonumber(act.baseHp) or 10
+                                if act.perTeam ~= nil then
+                                    local cnt = 0
+                                    for _, p in ipairs(player.GetAll()) do
+                                        if IsValid(p) and p:Team() == act.perTeam then cnt = cnt + 1 end
+                                    end
+                                    hp = hp + cnt * (tonumber(act.perTeamAdd) or 1)
+                                end
+                                SCRIPT_ENTITY_HP[key] = { hp = hp, maxHp = hp, stage = 3, broken = false }
+                                for _, tEnt in ipairs(ents.FindByName(targetName)) do
+                                    if IsValid(tEnt) then
+                                        tEnt:SetHealth(9999)
+                                        tEnt:Fire("color", "0 254 0", 0.05)
+                                    end
+                                end
+                                if isstring(act.hudTarget) and act.hudTarget ~= "" then
+                                    for _, hEnt in ipairs(ents.FindByName(act.hudTarget)) do
+                                        if IsValid(hEnt) then
+                                            hEnt:Fire("SetText", tostring(act.hudPrefix or "HP: ") .. tostring(hp), 0)
+                                        end
+                                    end
+                                end
+                            elseif act.mode == "hit" then
+                                local st = SCRIPT_ENTITY_HP[key]
+                                if not st then
+                                    st = { hp = tonumber(act.defaultHp) or 15, maxHp = tonumber(act.defaultHp) or 15, stage = 3, broken = false }
+                                    SCRIPT_ENTITY_HP[key] = st
+                                end
+                                if st.broken then return end
+                                local dmg = tonumber(rawArgs[tonumber(act.damageArgIndex) or 1]) or tonumber(act.damage) or 1
+                                st.hp = math.max(0, st.hp - dmg)
+                                local pct = st.maxHp > 0 and (st.hp * 100 / st.maxHp) or 0
+                                local grn = math.max(0, math.min(255, math.floor((pct + 1) * 10 / 4)))
+                                local red = math.max(0, math.min(255, 255 - grn))
+                                for _, tEnt in ipairs(ents.FindByName(targetName)) do
+                                    if IsValid(tEnt) then
+                                        tEnt:Fire("color", red .. " " .. grn .. " 0", 0)
+                                        if st.stage == 3 and pct < 66 and pct > 0 then
+                                            st.stage = 2
+                                            tEnt:Fire("FireUser1", "", 0.05)
+                                        end
+                                        if st.stage == 2 and pct < 33 and pct > 0 then
+                                            st.stage = 1
+                                            tEnt:Fire("FireUser2", "", 0.05)
+                                        end
+                                        if st.hp <= 0 then
+                                            st.broken = true
+                                            tEnt:Fire("Break", "", 0)
+                                        end
+                                    end
+                                end
+                                if isstring(act.hudTarget) and act.hudTarget ~= "" then
+                                    for _, hEnt in ipairs(ents.FindByName(act.hudTarget)) do
+                                        if IsValid(hEnt) then
+                                            hEnt:Fire("SetText", tostring(act.hudPrefix or "HP: ") .. tostring(st.hp), 0)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    elseif op == "delayed_fire_wildcard" then
+                        local tgt = substArgs(act.target or "")
+                        local inpCmd = tostring(act.input or "Trigger")
+                        local paramStr = substArgs(act.param or "")
+                        local stagger = tonumber(act.stagger) or 0
+                        if tgt ~= "" then
+                            local matched = ents.FindByName(tgt)
+                            for idx, e in ipairs(matched) do
+                                if IsValid(e) then
+                                    e:Fire(inpCmd, paramStr, stagger * (idx - 1), actActivator, actCaller)
+                                end
+                            end
+                        end
+                        if isstring(act.chatMessage) and act.chatMessage ~= "" then
+                            broadcastChat(substArgs(act.chatMessage))
+                        end
+                    elseif op == "chat_all" then
+                        local msg = act.message
+                        if istable(act.argMessages) then
+                            local argKey = tostring(rawArgs[1] or "")
+                            msg = act.argMessages[argKey] or act.message
+                        end
+                        broadcastChat(substArgs(msg))
                     else
-                        runScriptAct()
+                        executeAction(act, actActivator)
                     end
                 end
+                if delay > 0 then
+                    timer.Simple(delay, runScriptAct)
+                else
+                    runScriptAct()
+                end
+            end
+        end
+
+        if fnName and istable(cfg.scriptedFunctions) then
+            local fnSpec = cfg.scriptedFunctions[fnName] or cfg.scriptedFunctions[string.lower(fnName)]
+            if istable(fnSpec) then
+                local actions = fnSpec.op and { fnSpec } or (istable(fnSpec.actions) and fnSpec.actions or fnSpec)
+                runScriptActions(actions, activator, caller, ent)
                 return true
+            end
+        end
+
+        if fnName and istable(cfg.vscripts) then
+            local spec = cfg.vscripts[fnName]
+            if spec then
+                if spec.op == "add_health" and IsValid(activator) and activator:IsPlayer() then
+                    local arg = tonumber(rawArgs[1]) or 50
+                    local newHp = activator:Health() + arg
+                    activator:SetHealth(newHp)
+                    if spec.setMaxHealth then activator:SetMaxHealth(newHp) end
+                    return true
+                elseif spec.op == "chat_all" then
+                    broadcastChat(substArgs(spec.message or ""))
+                    return true
+                end
             end
         end
     end
@@ -1173,7 +1688,7 @@ hook.Add("SetupMove", "AIHammerRuntime_VehicleExitAndStrafe", function(ply, mv)
 
     local vst = VEHICLE_STATE[ply]
     if vst then
-        local nowUse = ply:KeyDown(IN_USE)
+        local nowUse = (mv and mv:KeyDown(IN_USE)) or ply:KeyDown(IN_USE)
         local wasUse = VEHICLE_LAST_USE_KEY[ply] or false
         VEHICLE_LAST_USE_KEY[ply] = nowUse
         if nowUse and not wasUse and (CurTime() - (vst.enteredAt or 0)) >= 0.35 then
@@ -1186,8 +1701,8 @@ hook.Add("SetupMove", "AIHammerRuntime_VehicleExitAndStrafe", function(ply, mv)
 
     local bspec = STRAFE_ACTIVE_UI[ply]
     if bspec then
-        local lNow = ply:KeyDown(IN_MOVELEFT)
-        local rNow = ply:KeyDown(IN_MOVERIGHT)
+        local lNow = (mv and mv:KeyDown(IN_MOVELEFT)) or ply:KeyDown(IN_MOVELEFT)
+        local rNow = (mv and mv:KeyDown(IN_MOVERIGHT)) or ply:KeyDown(IN_MOVERIGHT)
         if lNow ~= (STRAFE_LAST_LEFT[ply] or false) then
             for _, a in ipairs(bspec.leftActions or {}) do
                 local cmd = lNow and a.input or (string.lower(a.input) == "enable" and "Disable" or nil)
@@ -1213,7 +1728,33 @@ hook.Add("SetupMove", "AIHammerRuntime_VehicleExitAndStrafe", function(ply, mv)
     end
 end)
 
+local LAST_VEH_TRIG_TICK = 0
+
 hook.Add("Think", "AIHammerRuntime_VehiclePhysicsTick", function()
+    -- Poll trigger-entered physbox vehicles (Source 2013/GMod VPhysics breaks StartTouch on physbox-parented trigger_multiple)
+    local cfg = getActiveConfig()
+    local now = CurTime()
+    if cfg and istable(cfg.gameUiVehicles) and (now - LAST_VEH_TRIG_TICK) >= 0.05 then
+        LAST_VEH_TRIG_TICK = now
+        for _, vspec in pairs(cfg.gameUiVehicles) do
+            if vspec.entryKind ~= "trigger" or not vspec.driveButton or vspec.driveButton == "" then continue end
+            local trig = ents.FindByName(vspec.driveButton)[1]
+            if not IsValid(trig) then continue end
+            if trig:GetInternalVariable("m_bDisabled") == true then continue end
+            local mins, maxs = trig:WorldSpaceAABB()
+            if not mins or not maxs then continue end
+            local padMin = Vector(mins.x - 4, mins.y - 4, mins.z - 8)
+            local padMax = Vector(maxs.x + 4, maxs.y + 4, maxs.z + 8)
+            for _, ply in ipairs(ents.FindInBox(padMin, padMax)) do
+                if IsValid(ply) and ply:IsPlayer() and ply:Alive() and not VEHICLE_STATE[ply] then
+                    if enterGameUiVehicleDriver(ply, vspec) then
+                        break
+                    end
+                end
+            end
+        end
+    end
+
     for ply, st in pairs(VEHICLE_STATE) do
         if not IsValid(ply) or not ply:Alive() then
             if IsValid(ply) then
@@ -1391,6 +1932,12 @@ hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
     table.Empty(STRAFE_LAST_LEFT)
     table.Empty(STRAFE_LAST_RIGHT)
     table.Empty(SCRIPT_PICK_POOLS)
+    table.Empty(SCRIPT_COUNTERS)
+    table.Empty(SCRIPT_ONCE_FLAGS)
+    table.Empty(SCRIPT_OWNERS)
+    table.Empty(SCRIPT_SAVED_MODELS)
+    table.Empty(SCRIPT_ENTITY_HP)
+    clearScriptTimers()
     applyConstrainedWeaponPlacements()
     timer.Simple(0.2, function()
         rebuildPhysParentedHurts()

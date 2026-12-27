@@ -158,6 +158,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     const negated = pm.get("negated")?.value === "1";
     const iMagnitude = Number(pm.get("imagnitude")?.value ?? "0") || 0;
     const iRadiusOverride = Number(pm.get("iradiusoverride")?.value ?? "0") || 0;
+    const attach1 = (pm.get("attach1")?.value ?? "").trim();
     const vscripts = (pm.get("vscripts")?.value ?? "").trim().split(/\s+/).filter(Boolean);
 
     const connections = [];
@@ -183,7 +184,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     const rec = {
       id, classname, targetname, targetnameLower, parentname, parentnameLower: parentname.toLowerCase(),
       filtername, filternameLower: filtername.toLowerCase(), origin, damage,
-      filterteam, negated, iMagnitude, iRadiusOverride, vscripts, connections,
+      filterteam, negated, iMagnitude, iRadiusOverride, attach1, attach1Lower: attach1.toLowerCase(), vscripts, connections,
     };
     entities.push(rec);
     if (targetnameLower) {
@@ -494,6 +495,14 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
   const thrusterNames = new Set(
     entities.filter((e) => e.classname === "phys_thruster" && e.targetnameLower).map((e) => e.targetnameLower),
   );
+  const thrustersByAttach = new Map();
+  for (const e of entities) {
+    if (e.classname !== "phys_thruster") continue;
+    const att = e.attach1Lower || "";
+    if (!att) continue;
+    if (!thrustersByAttach.has(att)) thrustersByAttach.set(att, []);
+    thrustersByAttach.get(att).push(e);
+  }
   const findTriggeredGameUi = (startEnt) => {
     let relayName = null;
     const activatedUis = [];
@@ -526,20 +535,27 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     if ((phys.classname !== "func_physbox" && phys.classname !== "func_physbox_multiplayer") || !phys.targetname) {
       continue;
     }
-    const childBtns = (childrenByParent.get(phys.targetnameLower) ?? []).filter(
+    const directChildren = childrenByParent.get(phys.targetnameLower) ?? [];
+    const childBtns = directChildren.filter(
       (e) => (e.classname === "func_button" || e.classname === "func_rot_button") && e.targetname,
     );
-    if (childBtns.length === 0) continue;
+    const childTrigs = directChildren.filter(
+      (e) => (e.classname === "trigger_multiple" || e.classname === "trigger_once") && e.targetname,
+    );
+    const candidateEntries = childBtns.length > 0 ? childBtns : childTrigs;
+    if (candidateEntries.length === 0) continue;
 
     let driveSpec = null;
     const turrets = [];
-    for (const btn of childBtns) {
+    for (const btn of candidateEntries) {
+      const entryKind =
+        btn.classname === "trigger_multiple" || btn.classname === "trigger_once" ? "trigger" : "button";
       const res = findTriggeredGameUi(btn);
       if (!res.ui || !res.ui.targetname) continue;
       const ui = res.ui;
-      const hasSetParent = (btn.connections || []).some(
-        (c) => c.targetLower === "!activator" && c.inputLower === "setparent",
-      );
+      const hasSetParent =
+        (btn.connections || []).some((c) => c.targetLower === "!activator" && c.inputLower === "setparent") ||
+        (ui.connections || []).some((c) => c.targetLower === "!activator" && c.inputLower === "setparent");
       const uiDrivesThruster = (ui.connections || []).some((c) => {
         if (thrusterNames.has(c.targetLower)) return true;
         const targets = byName.get(c.targetLower) ?? [];
@@ -567,17 +583,48 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
             }
           }
         }
+        const hatchDoors = new Set();
+        const blockLoopingUis = new Set();
+        for (const c of ui.connections || []) {
+          if (c.inputLower === "close" || c.inputLower === "lock" || c.inputLower === "unlock") {
+            for (const t of byName.get(c.targetLower) ?? []) {
+              if ((t.classname === "func_door" || t.classname === "func_door_rotating") && t.targetname) {
+                hatchDoors.add(t.targetname);
+              }
+            }
+          }
+          if (c.outputLower === "playeron" && c.inputLower === "activate" && c.targetLower !== ui.targetnameLower) {
+            for (const t of byName.get(c.targetLower) ?? []) {
+              if (t.classname !== "game_ui" || !t.targetname) continue;
+              const selfLoops = (t.connections || []).some(
+                (tc) =>
+                  tc.outputLower === "playeron" &&
+                  tc.inputLower === "activate" &&
+                  (tc.targetLower === "!self" || tc.targetLower === t.targetnameLower),
+              );
+              const hasControlOutputs = (t.connections || []).some(
+                (tc) => tc.outputLower.startsWith("pressed") || tc.outputLower.startsWith("unpressed") || tc.outputLower.includes("axis"),
+              );
+              if (selfLoops && !hasControlOutputs) {
+                blockLoopingUis.add(t.targetname);
+              }
+            }
+          }
+        }
         driveSpec = {
           physboxName: phys.targetname,
           driveButton: btn.targetname,
+          entryKind,
           driveRelay: res.relayName || "",
           driveUi: ui.targetname,
           flightLift: hasAttack2Axis,
           anchorDriver: !hasAttack2Axis,
           blockThrusters: [...blockThrusters].sort(),
+          blockLoopingUis: [...blockLoopingUis].sort(),
+          hatchDoors: [...hatchDoors].sort(),
           turrets: [],
         };
-      } else {
+      } else if (entryKind === "button") {
         turrets.push({
           buttonName: btn.targetname,
           uiName: ui.targetname,
@@ -588,6 +635,49 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       driveSpec.turrets = turrets;
       gameUiVehicles[phys.targetnameLower] = driveSpec;
     }
+  }
+
+  // Generic physics projectile discovery: func_physbox with OnBreak -> env_explosion.Explode
+  const projectileExplode = [];
+  const seenProjectileNames = new Set();
+  for (const phys of entities) {
+    if ((phys.classname !== "func_physbox" && phys.classname !== "func_physbox_multiplayer") || !phys.targetname) {
+      continue;
+    }
+    if (seenProjectileNames.has(phys.targetnameLower)) continue;
+    let expEnt = null;
+    for (const c of phys.connections || []) {
+      if (c.outputLower !== "onbreak" || c.inputLower !== "explode") continue;
+      for (const t of byName.get(c.targetLower) ?? []) {
+        if (t.classname === "env_explosion") {
+          expEnt = t;
+          break;
+        }
+      }
+      if (expEnt) break;
+    }
+    if (!expEnt) continue;
+    const childBreakTrig = (childrenByParent.get(phys.targetnameLower) ?? []).some(
+      (ch) =>
+        (ch.classname === "trigger_once" || ch.classname === "trigger_multiple") &&
+        (ch.connections || []).some((c) => c.targetLower === phys.targetnameLower && c.inputLower === "break"),
+    );
+    const attachedThrusters = thrustersByAttach.get(phys.targetnameLower) ?? [];
+    if (!childBreakTrig && attachedThrusters.length === 0) continue;
+    seenProjectileNames.add(phys.targetnameLower);
+    const radius = expEnt.iRadiusOverride > 0 ? expEnt.iRadiusOverride : 200;
+    const damage = expEnt.iMagnitude > 0 ? expEnt.iMagnitude : 120;
+    const escaped = phys.targetnameLower.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const thrusterNamesUniq = [...new Set(attachedThrusters.map((t) => t.targetname).filter(Boolean))];
+    projectileExplode.push({
+      namePattern: `^${escaped}(&%d+)?$`,
+      radius,
+      damage,
+      graceTime: 0.08,
+      minSpeed: 20,
+      ...(thrusterNamesUniq.length === 1 ? { thrusterPrefix: thrusterNamesUniq[0] } : {}),
+      ...(thrusterNamesUniq.length > 1 ? { relatedPatterns: thrusterNamesUniq } : {}),
+    });
   }
 
   // Q40: Map-agnostic game_ui PressedMoveLeft/PressedMoveRight strafe bridge discovery
@@ -628,6 +718,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       grenadeEquipCount: Object.keys(grenadeEquips).length,
       gameUiVehicleCount: Object.keys(gameUiVehicles).length,
       gameUiStrafeBridgeCount: Object.keys(gameUiStrafeBridges).length,
+      projectileExplodeCount: projectileExplode.length,
     },
     sinkAnchors,
     implicitTagEdges,
@@ -641,6 +732,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       grenadeEquips,
       gameUiVehicles,
       gameUiStrafeBridges,
+      projectileExplode,
       vscripts: autoVscriptFuncs,
     },
   };

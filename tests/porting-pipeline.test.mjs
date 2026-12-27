@@ -375,6 +375,61 @@ entity { "id" "22" "classname" "logic_timer" "targetname" "t3_right" }
   assert.equal(audit.runtimeConfig.gameUiStrafeBridges.t3_ui.leftActions.length, 1);
 });
 
+test("discoverArtifactsAndAnchors discovers trigger-entered game_ui vehicles and physbox projectiles", async () => {
+  const { discoverArtifactsAndAnchors } = await import("../src/source-artifact-runtime.mjs");
+  const vmf = `
+world { "id" "1" "classname" "worldspawn" }
+entity { "id" "10" "classname" "func_physbox" "targetname" "tank_hull" }
+entity { "id" "11" "classname" "func_door_rotating" "targetname" "tank_hatch" "parentname" "tank_hull" }
+entity {
+  "id" "12" "classname" "trigger_multiple" "targetname" "tank_entry" "parentname" "tank_hull"
+  connections { "OnTrigger" "tank_ui,Activate,,0.5,-1" "OnTrigger" "tank_entry,Disable,,0,-1" }
+}
+entity {
+  "id" "13" "classname" "game_ui" "targetname" "tank_ui"
+  connections {
+    "PlayerOn" "!activator,SetParent,tank_slot,0,-1"
+    "PlayerOn" "tank_hatch,Close,,0,-1"
+    "PlayerOn" "tank_hatch,Lock,,0,-1"
+    "PlayerOn" "tank_keepalive_ui,Activate,,0.1,-1"
+    "PressedForward" "tank_fwd,Activate,,0,-1"
+  }
+}
+entity {
+  "id" "15" "classname" "game_ui" "targetname" "tank_keepalive_ui"
+  connections { "PlayerOn" "!self,Activate,,0.05,-1" }
+}
+entity { "id" "14" "classname" "phys_thruster" "targetname" "tank_fwd" "attach1" "tank_hull" }
+entity {
+  "id" "20" "classname" "func_physbox" "targetname" "tank_shell"
+  connections { "OnBreak" "tank_shell_exp,Explode,,0,-1" }
+}
+entity {
+  "id" "21" "classname" "trigger_once" "targetname" "tank_shell_tri" "parentname" "tank_shell"
+  connections { "OnTrigger" "tank_shell,Break,,0,-1" }
+}
+entity { "id" "22" "classname" "env_explosion" "targetname" "tank_shell_exp" "iRadiusOverride" "200" "iMagnitude" "350" }
+entity { "id" "23" "classname" "phys_thruster" "targetname" "tank_shell_force" "attach1" "tank_shell" }
+`;
+  const audit = discoverArtifactsAndAnchors(vmf);
+  assert.equal(audit.summary.gameUiVehicleCount, 1);
+  const tank = audit.runtimeConfig.gameUiVehicles.tank_hull;
+  assert.equal(tank.entryKind, "trigger");
+  assert.equal(tank.driveButton, "tank_entry");
+  assert.equal(tank.driveUi, "tank_ui");
+  assert.deepEqual(tank.hatchDoors, ["tank_hatch"]);
+  assert.deepEqual(tank.blockLoopingUis, ["tank_keepalive_ui"]);
+  assert.equal(audit.summary.projectileExplodeCount, 1);
+  assert.deepEqual(audit.runtimeConfig.projectileExplode[0], {
+    namePattern: "^tank_shell(&%d+)?$",
+    radius: 200,
+    damage: 350,
+    graceTime: 0.08,
+    minSpeed: 20,
+    thrusterPrefix: "tank_shell_force",
+  });
+});
+
 test("M2: isVtf75IncompatibleForGmod, getVtfImageDataRange (7.0/7.3+ trailing resource), and DXT1_ONEBITALPHA", async () => {
   const {
     isVtf75IncompatibleForGmod,
