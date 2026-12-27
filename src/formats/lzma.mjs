@@ -95,6 +95,22 @@ export function decompressZipLzmaEntry(compData, uncompressedSize) {
 }
 
 /**
+ * Returns true only when a normalized lowercase forward-slash ZIP/pakfile entry
+ * path is safe to materialize beneath an extraction directory on Windows & POSIX.
+ * Rejects drive-letter absolute paths (e.g. `c:/...`), illegal Windows filename
+ * characters, control bytes, empty paths, and `..` traversal segments.
+ */
+export function isSafePakRelativePath(norm) {
+  if (!norm || typeof norm !== "string") return false;
+  if (norm.startsWith("/") || norm.endsWith("/")) return false;
+  if (/^[a-z]:/i.test(norm)) return false;
+  if (/[:<>"|?*\x00-\x1f]/.test(norm)) return false;
+  const parts = norm.split("/");
+  if (parts.some((seg) => !seg || seg === "." || seg === "..")) return false;
+  return true;
+}
+
+/**
  * Fast single-process batch extractor for ZIP archives containing method-14 (LZMA)
  * entries (common in `bspzip -repack -compress` BSP pakfiles). Uses `7z` first,
  * falling back to Python stdlib `zipfile`. Returns extracted file list with
@@ -135,8 +151,10 @@ export function extractLzmaZipArchiveToDir(zipBuffer, outDir) {
           continue;
         }
         const rel = path.relative(stageDir, full).replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
-        if (!rel || rel.includes("..")) continue;
-        const target = path.join(absOut, rel);
+        if (!isSafePakRelativePath(rel)) continue;
+        const target = path.resolve(absOut, rel);
+        const checkRel = path.relative(absOut, target);
+        if (!checkRel || checkRel.startsWith("..") || path.isAbsolute(checkRel)) continue;
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.copyFileSync(full, target);
         const stat = fs.statSync(target);

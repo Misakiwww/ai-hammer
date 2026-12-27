@@ -30,11 +30,11 @@
  */
 import {createHash} from "node:crypto";
 import {mkdirSync, writeFileSync} from "node:fs";
-import {dirname, join, resolve} from "node:path";
+import {dirname, isAbsolute, join, relative, resolve} from "node:path";
 import {inflateRawSync} from "node:zlib";
 import {VmfError} from "./vmf-lossless.mjs";
 import {displacementBaseSolid,displacementDispinfoLines,readBspDisplacements} from "./source-bsp-displacement-restore.mjs";
-import {decompressBspBuffer,decompressSourceLzma,decompressZipLzmaEntry,extractLzmaZipArchiveToDir} from "./formats/lzma.mjs";
+import {decompressBspBuffer,decompressSourceLzma,decompressZipLzmaEntry,extractLzmaZipArchiveToDir,isSafePakRelativePath} from "./formats/lzma.mjs";
 
 export const SOURCE1_BSP_DECOMPILE_SCHEMA="source1-bsp-decompile-v1";
 
@@ -462,7 +462,11 @@ export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null}={}){
   const rawName=zip.toString("utf8",cursor+46,cursor+46+nameLen);
   cursor+=46+nameLen+extraLen+commentLen;
   const norm=rawName.replaceAll("\\","/").replace(/^\/+/,"").toLowerCase();
-  if(!norm||norm.endsWith("/")||norm.includes(".."))continue;
+  if(!norm||norm.endsWith("/"))continue;
+  if(!isSafePakRelativePath(norm)){
+   warnings.push({code:"BSP_PAK_UNSAFE_PATH",detail:norm});
+   continue;
+  }
   if(filterSet&&!filterSet.has(norm))continue;
   if(localOff+30>zip.length||zip.readUInt32LE(localOff)!==0x04034b50)continue;
   const lhNameLen=zip.readUInt16LE(localOff+26);
@@ -485,7 +489,12 @@ export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null}={}){
   }
   entries.push({path:norm,bytes:content.length});
   if(absOut){
-   const target=join(absOut,norm);
+   const target=resolve(absOut,norm);
+   const checkRel=relative(absOut,target);
+   if(!checkRel||checkRel.startsWith("..")||isAbsolute(checkRel)){
+    warnings.push({code:"BSP_PAK_UNSAFE_PATH",detail:norm});
+    continue;
+   }
    mkdirSync(dirname(target),{recursive:true});
    writeFileSync(target,content);
    writtenCount++;

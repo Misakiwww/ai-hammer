@@ -1650,3 +1650,70 @@ test("upgradeCutoutVmtsToAlphaTest uses real VTF pixel alpha histogram (upgrades
   assert.equal(resolveDecompiledToolTexture(0x1, 0x0100, "TOOLS/TOOLSNODRAW", true), "TOOLS/TOOLSHINT");
   assert.equal(resolveDecompiledToolTexture(0x30000008, 0, "", false), "TOOLS/TOOLSNODRAW");
 });
+
+test("extractBspPakfile skips drive-letter absolute paths and traversal entries safely", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-hammer-pak-safe-"));
+  try {
+    const buildStoredZip = (files) => {
+      const locals = [];
+      const centrals = [];
+      let offset = 0;
+      for (const { name, data } of files) {
+        const nameBuf = Buffer.from(name, "utf8");
+        const local = Buffer.alloc(30 + nameBuf.length + data.length);
+        local.writeUInt32LE(0x04034b50, 0);
+        local.writeUInt16LE(20, 4);
+        local.writeUInt16LE(0, 8);
+        local.writeUInt32LE(data.length, 18);
+        local.writeUInt32LE(data.length, 22);
+        local.writeUInt16LE(nameBuf.length, 26);
+        nameBuf.copy(local, 30);
+        data.copy(local, 30 + nameBuf.length);
+        locals.push(local);
+
+        const central = Buffer.alloc(46 + nameBuf.length);
+        central.writeUInt32LE(0x02014b50, 0);
+        central.writeUInt16LE(20, 4);
+        central.writeUInt16LE(20, 6);
+        central.writeUInt16LE(0, 10);
+        central.writeUInt32LE(data.length, 20);
+        central.writeUInt32LE(data.length, 24);
+        central.writeUInt16LE(nameBuf.length, 28);
+        central.writeUInt32LE(offset, 42);
+        nameBuf.copy(central, 46);
+        centrals.push(central);
+        offset += local.length;
+      }
+      const cdBuf = Buffer.concat(centrals);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...locals, cdBuf, eocd]);
+    };
+
+    const zip = buildStoredZip([
+      { name: "C:\\Users\\author\\Desktop\\map\\maps\\bad.nav", data: Buffer.from("nav") },
+      { name: "materials/../../escape.txt", data: Buffer.from("evil") },
+      { name: "materials/custom/ok.vmt", data: Buffer.from('"UnlitGeneric" {}') },
+    ]);
+    const bsp = Buffer.alloc(1036 + zip.length, 0);
+    bsp.write("VBSP", 0, "ascii");
+    bsp.writeInt32LE(20, 4);
+    bsp.writeInt32LE(1036, 8 + 40 * 16);
+    bsp.writeInt32LE(zip.length, 12 + 40 * 16);
+    zip.copy(bsp, 1036);
+
+    const outDir = join(dir, "out");
+    const res = extractBspPakfile(bsp, outDir);
+    assert.equal(res.entryCount, 1);
+    assert.equal(res.writtenCount, 1);
+    assert.equal(res.entries[0].path, "materials/custom/ok.vmt");
+    assert.equal(res.warnings.filter((w) => w.code === "BSP_PAK_UNSAFE_PATH").length, 2);
+    assert.equal(readFileSync(join(outDir, "materials", "custom", "ok.vmt"), "utf8"), '"UnlitGeneric" {}');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
