@@ -3,9 +3,14 @@ import assert from "node:assert/strict";
 import {
   IO_COVERAGE_SCHEMA,
   IO_GRAPH_SCHEMA,
+  PLAYBOOK_PLAN_SCHEMA,
   buildMapIoGraph,
+  buildPlaybookBlueprint,
+  formatPlaybookBlueprint,
   reconcileIoCoverage,
+  validatePlaybookPlan,
 } from "../src/source-io-coverage.mjs";
+import { buildMapMechanismDossier } from "../src/source-minigame-engine.mjs";
 
 function makeBoxSolid(id, minX, minY, minZ, maxX, maxY, maxZ, material = "DEV/DEV_MEASUREGENERIC01B") {
   return `
@@ -435,5 +440,265 @@ entity {
     assert.equal(cov.summary.guardsTotal, 2);
     assert.equal(cov.summary.guardsCovered, 2);
     assert.equal(cov.uncoveredGuards.length, 0);
+  });
+
+  it("enforces StartDisabled=1 precondition causal chain (including gated StartDisabled logic_timer) and builds/validates Playbook Blueprint (ADR 0006)", () => {
+    const precondVmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world { "id" "1" "classname" "worldspawn" ${makeBoxSolid(10, -2000, -2000, -32, 2000, 2000, 0)} }
+entity {
+  "id" "601"
+  "classname" "func_button"
+  "targetname" "arena_start_btn"
+  ${makeBoxSolid(6010, 0, -12, 48, 8, 12, 64)}
+  connections { "OnPressed" "arena_timer,Enable,,0,-1" }
+}
+entity {
+  "id" "602"
+  "classname" "logic_timer"
+  "targetname" "arena_timer"
+  "StartDisabled" "1"
+  "origin" "64 0 64"
+  connections { "OnTimer" "arena_hurt,Enable,,0,-1" }
+}
+entity {
+  "id" "603"
+  "classname" "trigger_hurt"
+  "targetname" "arena_hurt"
+  "StartDisabled" "1"
+  "damage" "50"
+  ${makeBoxSolid(6030, 128, -32, 0, 192, 32, 64, "TOOLS/TOOLSTRIGGER")}
+}
+entity {
+  "id" "604"
+  "classname" "trigger_hurt"
+  "targetname" "heal_pad"
+  "damage" "-20"
+  ${makeBoxSolid(6040, 1800, 0, 0, 1864, 64, 64, "TOOLS/TOOLSTRIGGER")}
+}
+entity {
+  "id" "605"
+  "classname" "func_button"
+  "targetname" "far_door_btn"
+  ${makeBoxSolid(6050, 1800, 100, 48, 1808, 124, 64)}
+  connections { "OnPressed" "far_door,Open,,0,-1" }
+}
+entity {
+  "id" "606"
+  "classname" "func_door"
+  "targetname" "far_door"
+  ${makeBoxSolid(6060, 1850, 100, 0, 1866, 164, 96)}
+}`;
+
+    const g = buildMapIoGraph(precondVmf, { mapName: "precond_test" });
+    const hurt = g.liveEntries.find((e) => e.targetname === "arena_hurt");
+    const heal = g.liveEntries.find((e) => e.targetname === "heal_pad");
+    assert.ok(hurt);
+    assert.equal(hurt.initiallyDisabled, true);
+    assert.equal(hurt.autoEnabled, false, "StartDisabled=1 logic_timer must NOT mark downstream hurt as autoEnabled");
+    assert.deepEqual(hurt.enablerEntryIds, ["601"]);
+    assert.equal(heal.isHealTrigger, true);
+
+    // Triggering arena_hurt BEFORE pressing arena_start_btn fails uncoveredPreconditions
+    const badOrder = reconcileIoCoverage(g, {
+      events: [
+        { kind: "entity_take_damage", ts: 2.0, inflictor_name: "arena_hurt", inflictor_class: "trigger_hurt" },
+        { kind: "accept_input", ts: 5.0, ent_name: "arena_start_btn", ent_class: "func_button", input: "Use" },
+        { kind: "accept_input", ts: 5.1, ent_name: "arena_timer", ent_class: "logic_timer", input: "Enable" },
+        { kind: "entity_take_damage", ts: 7.0, inflictor_name: "heal_pad", inflictor_class: "trigger_hurt" },
+        { kind: "accept_input", ts: 9.0, ent_name: "far_door_btn", ent_class: "func_button", input: "Use" },
+        { kind: "accept_input", ts: 9.1, ent_name: "far_door", ent_class: "func_door", input: "Open" },
+      ],
+    });
+    assert.equal(badOrder.ok, false);
+    assert.equal(badOrder.uncoveredPreconditions.length, 1);
+    assert.equal(badOrder.uncoveredPreconditions[0].entryId, "603");
+
+    // Pressing arena_start_btn BEFORE arena_hurt passes
+    const goodOrder = reconcileIoCoverage(g, {
+      events: [
+        { kind: "accept_input", ts: 1.0, ent_name: "arena_start_btn", ent_class: "func_button", input: "Use" },
+        { kind: "accept_input", ts: 1.1, ent_name: "arena_timer", ent_class: "logic_timer", input: "Enable" },
+        { kind: "accept_input", ts: 1.2, ent_name: "arena_hurt", ent_class: "trigger_hurt", input: "Enable" },
+        { kind: "entity_take_damage", ts: 2.0, inflictor_name: "arena_hurt", inflictor_class: "trigger_hurt" },
+        { kind: "entity_take_damage", ts: 7.0, inflictor_name: "heal_pad", inflictor_class: "trigger_hurt" },
+        { kind: "accept_input", ts: 9.0, ent_name: "far_door_btn", ent_class: "func_button", input: "Use" },
+        { kind: "accept_input", ts: 9.1, ent_name: "far_door", ent_class: "func_door", input: "Open" },
+      ],
+    });
+    assert.equal(goodOrder.ok, true);
+    assert.equal(goodOrder.uncoveredPreconditions.length, 0);
+    assert.equal(goodOrder.summary.preconditionsTotal, 1);
+    assert.equal(goodOrder.summary.preconditionsCovered, 1);
+
+    // Playbook blueprint formatting & plan validator
+    const bp = buildPlaybookBlueprint(precondVmf, { mapName: "precond_test" });
+    assert.equal(bp.preconditionChecklist.length, 1);
+    assert.equal(bp.stats.healTriggersCount, 1);
+    const text = formatPlaybookBlueprint(bp);
+    assert.match(text, /StartDisabled\(enabledBy:#601:arena_start_btn\)/);
+    assert.match(text, /HEAL\(dmg=-20\)/);
+
+    const dossier = buildMapMechanismDossier(precondVmf, { mapName: "precond_test" });
+    const allCids = dossier.summary.map((c) => c.componentId);
+    assert.ok(allCids.length >= 2);
+
+    // Grab-bag merging far uncoupled components without mergeReason + omitting precondition must fail
+    const badPlan = validatePlaybookPlan({
+      plan: {
+        schema: PLAYBOOK_PLAN_SCHEMA,
+        playbooks: [
+          {
+            id: "PB_grab_bag",
+            name: "Everything merged",
+            roomOrUnit: "mixed",
+            componentIds: allCids,
+            stateMachinePhases: ["press everything"],
+          },
+        ],
+      },
+      dossier,
+      ioGraph: g,
+    });
+    assert.equal(badPlan.ok, false);
+    assert.ok(badPlan.errors.some((e) => e.includes("mergeReason")));
+    assert.ok(badPlan.errors.some((e) => e.includes("precondition")));
+
+    // Clean split plan acknowledging precondition #601 -> #603 passes
+    const goodPlan = validatePlaybookPlan({
+      plan: {
+        schema: PLAYBOOK_PLAN_SCHEMA,
+        playbooks: allCids.map((cid, idx) => ({
+          id: `PB0${idx + 1}`,
+          name: `Unit ${cid}`,
+          roomOrUnit: `room_${idx + 1}`,
+          componentIds: [cid],
+          preconditions: ["unlock #603 arena_hurt via #601 arena_start_btn"],
+          stateMachinePhases: ["unlock via arena_start_btn", "verify damage/door", "reset"],
+        })),
+      },
+      dossier,
+      ioGraph: g,
+    });
+    assert.equal(goodPlan.ok, true, `unexpected plan errors: ${goodPlan.errors.join("; ")}`);
+  });
+
+  it("blocks plan.deadLeftovers tampering, empty waiver reason, Disable-button false enabler, substring ID false positive, and allows >1200u sink-coupled merges (wb-review fixes)", () => {
+    const vmf = `versioninfo { "editorversion" "400" "formatversion" "100" }
+world { "id" "1" "classname" "worldspawn" ${makeBoxSolid(10, -2500, -2500, -32, 2500, 2500, 0)} }
+entity {
+  "id" "12"
+  "classname" "func_button"
+  "targetname" "btn_enable"
+  ${makeBoxSolid(120, 0, -12, 48, 8, 12, 64)}
+  connections { "OnPressed" "gated_timer,Enable,,0,-1" }
+}
+entity {
+  "id" "13"
+  "classname" "func_button"
+  "targetname" "btn_disable"
+  ${makeBoxSolid(130, 32, -12, 48, 40, 12, 64)}
+  connections { "OnPressed" "gated_timer,Disable,,0,-1" }
+}
+entity {
+  "id" "14"
+  "classname" "logic_timer"
+  "targetname" "gated_timer"
+  "StartDisabled" "1"
+  "origin" "64 0 64"
+  connections { "OnTimer" "gated_hurt,Enable,,0,-1" }
+}
+entity {
+  "id" "15"
+  "classname" "trigger_hurt"
+  "targetname" "gated_hurt"
+  "StartDisabled" "1"
+  "damage" "50"
+  ${makeBoxSolid(150, 128, -32, 0, 192, 32, 64, "TOOLS/TOOLSTRIGGER")}
+}
+entity {
+  "id" "20"
+  "classname" "func_button"
+  "targetname" "remote_ctrl_btn"
+  ${makeBoxSolid(200, -1800, 0, 48, -1792, 24, 64)}
+  connections { "OnPressed" "remote_tp,Enable,,0,-1" }
+}
+entity {
+  "id" "21"
+  "classname" "trigger_teleport"
+  "targetname" "remote_tp"
+  "target" "dest_remote"
+  ${makeBoxSolid(210, 1800, 0, 0, 1864, 64, 64, "TOOLS/TOOLSTRIGGER")}
+}`;
+    const u8 = new TextEncoder().encode(vmf);
+    const bp = buildPlaybookBlueprint(u8, { mapName: "review_map" });
+    assert.ok(bp.stats.liveEntriesCount >= 4);
+
+    const g = buildMapIoGraph(u8, { mapName: "review_map" });
+    const hurt = g.liveEntries.find((e) => e.entryId === "15");
+    assert.ok(hurt);
+    assert.deepEqual(hurt.enablerEntryIds, ["12"], "Disable button #13 must NOT be treated as an enabler");
+
+    const dossier = buildMapMechanismDossier(vmf, { mapName: "review_map" });
+    const allCids = dossier.summary.map((c) => c.componentId);
+
+    // 1) Self-declared plan.deadLeftovers, empty preDeclaredWaivers reason, wrong map, and substring "1200u" false match must ALL fail
+    const tampered = validatePlaybookPlan({
+      plan: {
+        schema: PLAYBOOK_PLAN_SCHEMA,
+        map: "other_map",
+        deadLeftovers: [allCids[0]],
+        preDeclaredWaivers: [{ entryId: "999", reason: "   " }],
+        playbooks: allCids.map((cid, idx) => ({
+          id: `PB_${idx + 1}`,
+          name: `Unit ${cid}`,
+          roomOrUnit: `room_${idx + 1}`,
+          componentIds: [cid],
+          stateMachinePhases: ["walk 1200u across arena"], // must NOT match entryId "12"
+        })),
+      },
+      dossier,
+      ioGraph: g,
+      deadLeftovers: [],
+      expectedMapName: "review_map",
+    });
+    assert.equal(tampered.ok, false);
+    assert.ok(tampered.errors.some((e) => e.includes("Plan map mismatch")));
+    assert.ok(tampered.errors.some((e) => e.includes("unverified deadLeftover")));
+    assert.ok(tampered.errors.some((e) => e.includes("missing a non-empty reason")));
+    assert.ok(tampered.errors.some((e) => e.includes("precondition")));
+
+    // 2) >1200u components coupled via sink `nodeId` (btn #20 -> remote_tp #21) do NOT require mergeReason
+    const ctrlComp = g.liveEntries.find((e) => e.entryId === "20")?.componentId;
+    const tpComp = g.liveEntries.find((e) => e.entryId === "21")?.componentId;
+    if (ctrlComp && tpComp && ctrlComp !== tpComp) {
+      const rest = allCids.filter((c) => c !== ctrlComp && c !== tpComp);
+      const sinkCoupledPlan = validatePlaybookPlan({
+        plan: {
+          schema: PLAYBOOK_PLAN_SCHEMA,
+          map: "review_map",
+          playbooks: [
+            {
+              id: "PB_coupled",
+              name: "Remote Control + Teleport",
+              roomOrUnit: "remote_pair",
+              componentIds: [ctrlComp, tpComp],
+              stateMachinePhases: ["press remote_ctrl_btn", "walk remote_tp"],
+            },
+            ...rest.map((cid, i) => ({
+              id: `PB_rest_${i}`,
+              name: `Rest ${cid}`,
+              roomOrUnit: `rest_${i}`,
+              componentIds: [cid],
+              preconditions: [{ entryId: "15", enablerEntryId: "12" }],
+              stateMachinePhases: ["press #12", "test #15"],
+            })),
+          ],
+        },
+        dossier,
+        ioGraph: g,
+        expectedMapName: "review_map",
+      });
+      assert.equal(sinkCoupledPlan.ok, true, `sink-coupled >1200u pair should pass without mergeReason: ${sinkCoupledPlan.errors.join("; ")}`);
+    }
   });
 });

@@ -25,6 +25,14 @@ import { buildMapMechanismDossier } from "./source-minigame-engine.mjs";
 
 export const IO_GRAPH_SCHEMA = "source1-io-graph-v1";
 export const IO_COVERAGE_SCHEMA = "source1-io-coverage-v1";
+export const PLAYBOOK_PLAN_SCHEMA = "ai-hammer-e2e-playbook-plan-v1";
+export const YELLOW_CATEGORIES = new Set([
+  "manual_gunfire_or_grenade",
+  "long_random_window",
+  "physics_prop_manual",
+  "visual_only_unobservable",
+]);
+export const MAX_UNCOUPLED_MERGE_DIST_U = 1200;
 
 const BUTTON_CLASSES = new Set(["func_button", "func_rot_button"]);
 
@@ -404,7 +412,15 @@ function extractWorldSpatialIndex(parsed) {
   return { worldSolids, worldSpatial: buildSpatialGrid(worldSolids, 256) };
 }
 
-function buildDossierComponentMap(buf, mapName, includeDossierMapping) {
+function toVmfBuffer(vmfInput) {
+  if (Buffer.isBuffer(vmfInput)) return vmfInput;
+  if (vmfInput instanceof Uint8Array) {
+    return Buffer.from(vmfInput.buffer, vmfInput.byteOffset, vmfInput.byteLength);
+  }
+  return Buffer.from(String(vmfInput ?? ""), "utf8");
+}
+
+function buildDossierComponentMap(buf, mapName, includeDossierMapping, existingDossier = null) {
   const componentByEntId = new Map();
   const componentByName = new Map();
   let dossierWarning = null;
@@ -412,7 +428,7 @@ function buildDossierComponentMap(buf, mapName, includeDossierMapping) {
     return { componentByEntId, componentByName, dossierWarning };
   }
   try {
-    const dossier = buildMapMechanismDossier(buf, { mapName });
+    const dossier = existingDossier || buildMapMechanismDossier(buf, { mapName });
     for (const [compId, det] of Object.entries(dossier.detailsById || {})) {
       for (const m of det.members || []) {
         if (m.id) componentByEntId.set(String(m.id), compId);
@@ -443,6 +459,9 @@ function extractEntityNodes(parsed, componentByEntId, componentByName) {
     const parentname = (pm.get("parentname")?.value ?? "").trim();
     const startDisabled = (pm.get("startdisabled")?.value ?? "0").trim() === "1";
     const spawnflags = Number.parseInt(pm.get("spawnflags")?.value ?? "0", 10) || 0;
+    const rawDamage = pm.get("damage")?.value;
+    const parsedDamage = rawDamage !== undefined && String(rawDamage).trim() !== "" ? Number(rawDamage) : null;
+    const damage = Number.isFinite(parsedDamage) ? parsedDamage : null;
     const { solids, bbox } = extractEntitySolids(ent);
     const origin = parseOrigin(pm.get("origin")?.value) || bbox?.center || null;
 
@@ -494,6 +513,7 @@ function extractEntityNodes(parsed, componentByEntId, componentByName) {
       parentname,
       startDisabled,
       spawnflags,
+      damage,
       origin,
       bbox,
       solidCount: solids.length,
@@ -743,6 +763,79 @@ function collectDownstreamSinks(entryNode, nodeById, outgoingByNodeId) {
   return { sinks, maxDelaySec: round1(maxDelaySec) };
 }
 
+const NON_ENABLING_PARENT_INPUTS = new Set([
+  "disable",
+  "lock",
+  "kill",
+  "killhierarchy",
+  "cancelpending",
+  "disablemotion",
+  "stop",
+  "close",
+  "turnoff",
+  "stopsound",
+  "fadeout",
+]);
+
+function collectUpstreamEnablers(targetNodeId, nodeById, incomingByNodeId) {
+  const directIncoming = (incomingByNodeId.get(targetNodeId) || []).filter((e) =>
+    ENABLE_INPUTS.has(e.inputLower)
+  );
+  const directDetails = directIncoming.map((e) => {
+    const src = nodeById.get(e.fromId);
+    return {
+      id: e.fromId,
+      classname: src?.classname || e.fromClass || "",
+      targetname: src?.targetname || e.fromName || "",
+      input: e.input,
+      delay: e.delay || 0,
+    };
+  });
+
+  const enablerEntryIds = new Set();
+  let autoEnabled = false;
+  const visited = new Set([targetNodeId]);
+  const queue = directIncoming.map((e) => ({ nodeId: e.fromId, depth: 1 }));
+
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (cur.depth > 8 || visited.has(cur.nodeId)) continue;
+    visited.add(cur.nodeId);
+    const n = nodeById.get(cur.nodeId);
+    if (!n) continue;
+
+    if (n.classname === "logic_auto" || (n.classname === "logic_timer" && !n.startDisabled)) {
+      autoEnabled = true;
+    }
+    if (
+      BUTTON_CLASSES.has(n.classname) ||
+      TRIGGER_ENTRY_CLASSES.has(n.classname) ||
+      n.classname === "game_ui" ||
+      BREAKABLE_ENTRY_CLASSES.has(n.classname)
+    ) {
+      enablerEntryIds.add(n.id);
+      continue;
+    }
+
+    if (PURE_ROUTING_CLASSES.has(n.classname) || n.classname === "point_template" || n.classname === "env_entity_maker") {
+      const parentEdges = incomingByNodeId.get(n.id) || [];
+      for (const pe of parentEdges) {
+        if (NON_ENABLING_PARENT_INPUTS.has(pe.inputLower)) continue;
+        if (!visited.has(pe.fromId)) {
+          queue.push({ nodeId: pe.fromId, depth: cur.depth + 1 });
+        }
+      }
+    }
+  }
+
+  return {
+    directIds: directIncoming.map((e) => e.fromId),
+    directDetails,
+    enablerEntryIds: [...enablerEntryIds],
+    autoEnabled,
+  };
+}
+
 function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNodeId, incomingByNodeId, worldSpatial) {
   const liveEntries = [];
   const inertEntries = [];
@@ -774,10 +867,8 @@ function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNode
       continue;
     }
 
-    const incoming = incomingByNodeId.get(node.id) || [];
-    const enabledBy = incoming
-      .filter((e) => ENABLE_INPUTS.has(e.inputLower))
-      .map((e) => e.fromId);
+    const upstreamEnablers = collectUpstreamEnablers(node.id, nodeById, incomingByNodeId);
+    const enabledBy = upstreamEnablers.directIds;
     if (node.startDisabled && enabledBy.length === 0) {
       unreachableEntries.push({
         entryId: node.id,
@@ -835,6 +926,16 @@ function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNode
       g.entryIds.push(node.id);
     }
 
+    const isHealTrigger = node.classname === "trigger_hurt" && node.damage !== null && node.damage < 0;
+    const isPhysicsOnlyTrigger = isTrigger && (node.spawnflags & 8) !== 0 && (node.spawnflags & 1) === 0;
+    const directConnections = node.connections.slice(0, 8).map((c) => ({
+      output: c.output,
+      target: c.target,
+      input: c.input,
+      param: c.param,
+      delay: c.delay,
+    }));
+
     liveEntries.push({
       entryId: node.id,
       classname: node.classname,
@@ -843,6 +944,14 @@ function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNode
       interactionKind,
       initiallyDisabled: node.startDisabled,
       enabledBy,
+      enabledByDetails: upstreamEnablers.directDetails,
+      enablerEntryIds: upstreamEnablers.enablerEntryIds,
+      autoEnabled: upstreamEnablers.autoEnabled,
+      spawnflags: node.spawnflags,
+      damage: node.damage,
+      parentname: node.parentname || null,
+      isHealTrigger,
+      isPhysicsOnlyTrigger,
       filtername: node.filtername || null,
       guardId,
       origin: node.origin,
@@ -851,6 +960,7 @@ function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNode
       solidCount: node.solidCount,
       maxDelaySec,
       candidateStandPositions,
+      directConnections,
       sinks,
     });
   }
@@ -861,15 +971,16 @@ function classifyEntriesAndGuards(nodes, nodeById, filtersByName, outgoingByNode
 /**
  * Build the L1 zero-business-assumption Entity I/O Control Flow Graph from a VMF.
  */
-export function buildMapIoGraph(vmfInput, { mapName = "map", includeDossierMapping = true } = {}) {
-  const buf = vmfInput instanceof Uint8Array ? vmfInput : Buffer.from(String(vmfInput ?? ""), "utf8");
+export function buildMapIoGraph(vmfInput, { mapName = "map", includeDossierMapping = true, dossier = null } = {}) {
+  const buf = toVmfBuffer(vmfInput);
   const parsed = parseVmf(buf);
 
   const { worldSolids, worldSpatial } = extractWorldSpatialIndex(parsed);
   const { componentByEntId, componentByName, dossierWarning } = buildDossierComponentMap(
     buf,
     mapName,
-    includeDossierMapping
+    includeDossierMapping,
+    dossier
   );
   const { nodes, nodeById, nodesByName, filtersByName, parseWarnings: entWarnings } = extractEntityNodes(
     parsed,
@@ -1397,12 +1508,90 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
     }
   }
 
+  // Reconcile L1.5 StartDisabled precondition causal chains:
+  // Any non-auto-enabled StartDisabled=1 entry with player-interactive enablerEntryIds must observe
+  // either an Enable/Unlock/Toggle AcceptInput targeting the entry OR a trigger hit of >= 1 upstream
+  // enabler entry BEFORE the entry itself is exercised.
+  const uncoveredPreconditions = [];
+  let totalPreconditionChecks = 0;
+  let coveredPreconditionChecks = 0;
+
+  function matchesEnableInputForEntry(entry, ev) {
+    if (ev.kind !== "accept_input" || !ENABLE_INPUTS.has(ev.input)) return false;
+    const nameLower = (entry.targetname || "").toLowerCase();
+    const clsLower = (entry.classname || "").toLowerCase();
+    if (nameLower && ev.entName === nameLower) return true;
+    if (!nameLower && ev.entClass === clsLower && posNearGeometry(ev.entPos, entry)) return true;
+    return false;
+  }
+
+  for (const entry of liveEntries) {
+    if (!entry.initiallyDisabled || entry.autoEnabled) continue;
+    const enablerIds = Array.isArray(entry.enablerEntryIds) ? entry.enablerEntryIds : [];
+    const directEnabledBy = Array.isArray(entry.enabledBy) ? entry.enabledBy : [];
+    if (enablerIds.length === 0 && directEnabledBy.length === 0) continue;
+    if (
+      waiverByEntryId.has(entry.entryId) ||
+      (entry.targetname && waiverByName.has(entry.targetname.toLowerCase()))
+    ) {
+      continue;
+    }
+
+    totalPreconditionChecks++;
+    const effectiveEnablerIds = enablerIds.length > 0 ? enablerIds : directEnabledBy;
+    const entryHits = entryHitsById.get(entry.entryId) || [];
+    if (entryHits.length === 0) {
+      uncoveredPreconditions.push({
+        entryId: entry.entryId,
+        classname: entry.classname,
+        targetname: entry.targetname,
+        componentId: entry.componentId,
+        enablerEntryIds: effectiveEnablerIds,
+        reason: "start_disabled_entry_never_triggered",
+      });
+      continue;
+    }
+
+    const enableCandidates = [];
+    for (const ev of events) {
+      if (matchesEnableInputForEntry(entry, ev)) enableCandidates.push(ev);
+    }
+    for (const eid of enablerIds) {
+      for (const eh of (entryHitsById.get(String(eid)) || [])) {
+        enableCandidates.push(eh);
+      }
+    }
+
+    const enabledBeforeHit = entryHits.some((hitEv) =>
+      enableCandidates.some((enEv) => {
+        if (enEv.ts !== null && hitEv.ts !== null) return enEv.ts <= hitEv.ts + 0.05;
+        return enEv.idx <= hitEv.idx;
+      })
+    );
+
+    if (enabledBeforeHit) {
+      coveredPreconditionChecks++;
+    } else {
+      uncoveredPreconditions.push({
+        entryId: entry.entryId,
+        classname: entry.classname,
+        targetname: entry.targetname,
+        componentId: entry.componentId,
+        enablerEntryIds: effectiveEnablerIds,
+        reason: "start_disabled_triggered_without_prior_enabler",
+      });
+    }
+  }
+
   const activeEntriesTotal = liveEntries.length - waivedEntries.length;
   const entryCoveragePct = activeEntriesTotal > 0
     ? round1((coveredEntryIds.size / activeEntriesTotal) * 100)
     : 100;
   const guardCoveragePct = totalGuardChecks > 0
     ? round1((coveredGuardChecks / totalGuardChecks) * 100)
+    : 100;
+  const preconditionCoveragePct = totalPreconditionChecks > 0
+    ? round1((coveredPreconditionChecks / totalPreconditionChecks) * 100)
     : 100;
   const entrySinkReachPct = coveredEntryIds.size > 0
     ? round1((entriesReachingAnySink / coveredEntryIds.size) * 100)
@@ -1417,7 +1606,8 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
       !traceTruncated &&
       uncoveredEntries.length === 0 &&
       uncoveredGuards.length === 0 &&
-      uncoveredSinks.length === 0,
+      uncoveredSinks.length === 0 &&
+      uncoveredPreconditions.length === 0,
     summary: {
       liveEntriesTotal: liveEntries.length,
       liveEntriesWaived: waivedEntries.length,
@@ -1425,11 +1615,14 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
       liveEntriesCovered: coveredEntryIds.size,
       guardsTotal: totalGuardChecks,
       guardsCovered: coveredGuardChecks,
+      preconditionsTotal: totalPreconditionChecks,
+      preconditionsCovered: coveredPreconditionChecks,
       entriesReachingAnySink,
       sinkGroupsTotal: totalExpectedSinkGroups,
       sinkGroupsCovered: totalCoveredSinkGroups,
       entryCoveragePct,
       guardCoveragePct,
+      preconditionCoveragePct,
       entrySinkReachPct,
       sinkCoveragePct: entrySinkReachPct,
       sinkGroupsCoveragePct,
@@ -1440,6 +1633,451 @@ export function reconcileIoCoverage(staticGraph, runtimeTrace = {}, manualWaiver
     uncoveredEntries,
     uncoveredGuards,
     uncoveredSinks,
+    uncoveredPreconditions,
     waivedEntries,
+  };
+}
+
+/**
+ * Build a grouped, state-machine-oriented E2E Playbook Blueprint from a VMF.
+ * Surfaces StartDisabled=1 enabler chains, team guards, heal/physics-only triggers,
+ * and direct I/O connections per component so an AI writes real playbooks instead of flat entry sweeps.
+ */
+export function buildPlaybookBlueprint(vmfInput, { mapName = "map" } = {}) {
+  const buf = toVmfBuffer(vmfInput);
+  const dossier = buildMapMechanismDossier(buf, { mapName });
+  const ioGraph = buildMapIoGraph(buf, { mapName, includeDossierMapping: true, dossier });
+
+  const entriesByComp = new Map();
+  const unmappedEntries = [];
+  for (const e of ioGraph.liveEntries || []) {
+    if (e.componentId) {
+      if (!entriesByComp.has(e.componentId)) entriesByComp.set(e.componentId, []);
+      entriesByComp.get(e.componentId).push(e);
+    } else {
+      unmappedEntries.push(e);
+    }
+  }
+
+  const entryById = new Map((ioGraph.liveEntries || []).map((e) => [String(e.entryId), e]));
+  const guardById = new Map((ioGraph.guards || []).map((g) => [g.guardId, g]));
+
+  const formatEntryBrief = (e) => {
+    const stand = e.candidateStandPositions?.[0]?.pos || null;
+    const guard = e.guardId ? guardById.get(e.guardId) : null;
+    return {
+      entryId: e.entryId,
+      classname: e.classname,
+      targetname: e.targetname || "(anon)",
+      componentId: e.componentId || null,
+      interactionKind: e.interactionKind,
+      initiallyDisabled: Boolean(e.initiallyDisabled),
+      autoEnabled: Boolean(e.autoEnabled),
+      enablerEntryIds: e.enablerEntryIds || [],
+      enablerNames: (e.enablerEntryIds || []).map((id) => {
+        const src = entryById.get(String(id));
+        return src ? `#${id}:${src.targetname || src.classname}` : `#${id}`;
+      }),
+      enabledByDetails: e.enabledByDetails || [],
+      isHealTrigger: Boolean(e.isHealTrigger),
+      isPhysicsOnlyTrigger: Boolean(e.isPhysicsOnlyTrigger),
+      damage: e.damage ?? null,
+      spawnflags: e.spawnflags ?? 0,
+      parentname: e.parentname || null,
+      guard: guard
+        ? { guardId: guard.guardId, filterName: guard.filterName, filterTeam: guard.filterTeam, negated: guard.negated }
+        : null,
+      standPos: stand,
+      samplePos: e.samplePos || e.origin || null,
+      maxDelaySec: e.maxDelaySec || 0,
+      directConnections: (e.directConnections || []).slice(0, 5),
+      sinkPreview: (e.sinks || []).slice(0, 5).map((s) => `${s.classname}:${s.targetname || "(anon)"}.${s.input || s.effect}`),
+    };
+  };
+
+  const components = (dossier.summary || []).map((c) => {
+    const entries = (entriesByComp.get(c.componentId) || []).map(formatEntryBrief);
+    const preconditions = entries.filter((e) => e.initiallyDisabled && !e.autoEnabled && e.enablerEntryIds.length > 0);
+    const guards = entries.filter((e) => e.guard !== null);
+    const healTriggers = entries.filter((e) => e.isHealTrigger);
+    const physicsOnlyTriggers = entries.filter((e) => e.isPhysicsOnlyTrigger);
+    return {
+      componentId: c.componentId,
+      archetype: c.archetype,
+      label: c.label,
+      centroid: c.centroid,
+      counts: c.counts,
+      features: c.features || [],
+      maxIoDelaySec: c.maxIoDelaySec || 0,
+      sampleNames: c.sampleNames || [],
+      entries,
+      preconditionCount: preconditions.length,
+      guardCount: guards.length,
+      healTriggerCount: healTriggers.length,
+      physicsOnlyCount: physicsOnlyTriggers.length,
+    };
+  });
+
+  const preconditionChecklist = (ioGraph.liveEntries || [])
+    .filter((e) => e.initiallyDisabled && !e.autoEnabled && (e.enablerEntryIds || []).length > 0)
+    .map((e) => ({
+      entryId: e.entryId,
+      componentId: e.componentId || null,
+      classname: e.classname,
+      targetname: e.targetname || "(anon)",
+      enablerEntryIds: e.enablerEntryIds,
+      enablerNames: e.enablerEntryIds.map((id) => {
+        const src = entryById.get(String(id));
+        return src ? `#${id}:${src.targetname || src.classname}` : `#${id}`;
+      }),
+    }));
+
+  return {
+    schema: "source1-playbook-blueprint-v1",
+    map: mapName,
+    stats: {
+      componentCount: components.length,
+      liveEntriesCount: (ioGraph.liveEntries || []).length,
+      unmappedLiveEntriesCount: unmappedEntries.length,
+      guardsCount: (ioGraph.guards || []).length,
+      preconditionsCount: preconditionChecklist.length,
+      healTriggersCount: (ioGraph.liveEntries || []).filter((e) => e.isHealTrigger).length,
+      physicsOnlyTriggersCount: (ioGraph.liveEntries || []).filter((e) => e.isPhysicsOnlyTrigger).length,
+    },
+    components,
+    unmappedEntries: unmappedEntries.map(formatEntryBrief),
+    preconditionChecklist,
+    guards: ioGraph.guards || [],
+  };
+}
+
+export function formatPlaybookBlueprint(blueprint) {
+  const s = blueprint.stats;
+  const lines = [
+    `=== E2E Playbook Blueprint: ${blueprint.map} ===`,
+    `components=${s.componentCount} | liveEntries=${s.liveEntriesCount} (unmapped=${s.unmappedLiveEntriesCount}) | StartDisabledPreconditions=${s.preconditionsCount} | teamGuards=${s.guardsCount} | healTriggers=${s.healTriggersCount} | physicsOnly=${s.physicsOnlyTriggersCount}`,
+    "",
+  ];
+
+  for (const c of blueprint.components) {
+    const pos = c.centroid ? `(${Math.round(c.centroid.x)},${Math.round(c.centroid.y)},${Math.round(c.centroid.z)})` : "(?)";
+    const flags = [];
+    if (c.preconditionCount > 0) flags.push(`PRECOND=${c.preconditionCount}`);
+    if (c.guardCount > 0) flags.push(`GUARD=${c.guardCount}`);
+    if (c.healTriggerCount > 0) flags.push(`HEAL=${c.healTriggerCount}`);
+    if (c.physicsOnlyCount > 0) flags.push(`PHYS_ONLY=${c.physicsOnlyCount}`);
+    if (c.features.length > 0) flags.push(...c.features);
+    lines.push(
+      `[${c.componentId}] ${c.archetype} | ${c.label} | pos=${pos} | entries=${c.entries.length}${flags.length ? ` | ${flags.join(", ")}` : ""}`
+    );
+    for (const e of c.entries) {
+      const tags = [];
+      if (e.initiallyDisabled) {
+        tags.push(
+          e.autoEnabled
+            ? "StartDisabled(auto)"
+            : `StartDisabled(enabledBy:${e.enablerNames.join(",") || "direct"})`
+        );
+      }
+      if (e.isHealTrigger) tags.push(`HEAL(dmg=${e.damage})`);
+      if (e.isPhysicsOnlyTrigger) tags.push(`PHYSICS_ONLY(sf=${e.spawnflags})`);
+      if (e.guard) tags.push(`GUARD(${e.guard.filterName}:team=${e.guard.filterTeam}${e.guard.negated ? ",neg" : ""})`);
+      if (e.parentname) tags.push(`parent=${e.parentname}`);
+      const coord = e.standPos
+        ? `stand=(${e.standPos.x},${e.standPos.y},${e.standPos.z})`
+        : e.samplePos
+          ? `sample=(${e.samplePos.x},${e.samplePos.y},${e.samplePos.z})`
+          : "";
+      const connStr = e.directConnections.length > 0
+        ? ` io=[${e.directConnections.slice(0, 3).map((x) => `${x.output}->${x.target}.${x.input}${x.delay ? `(+${x.delay}s)` : ""}`).join("; ")}]`
+        : (e.sinkPreview.length > 0 ? ` sinks=[${e.sinkPreview.slice(0, 2).join("; ")}]` : "");
+      lines.push(
+        `  - #${e.entryId} ${e.classname} "${e.targetname}" ${coord}${tags.length ? ` [${tags.join(" | ")}]` : ""}${connStr}`
+      );
+    }
+  }
+
+  if (blueprint.unmappedEntries.length > 0) {
+    lines.push("", `=== Unmapped Live Entries (${blueprint.unmappedEntries.length}) ===`);
+    for (const e of blueprint.unmappedEntries) {
+      const tags = [];
+      if (e.initiallyDisabled) tags.push(`StartDisabled(enabledBy:${e.enablerNames.join(",") || "auto"})`);
+      if (e.isHealTrigger) tags.push(`HEAL(dmg=${e.damage})`);
+      if (e.isPhysicsOnlyTrigger) tags.push(`PHYSICS_ONLY(sf=${e.spawnflags})`);
+      if (e.guard) tags.push(`GUARD(${e.guard.filterName}:team=${e.guard.filterTeam})`);
+      const coord = e.standPos
+        ? `stand=(${e.standPos.x},${e.standPos.y},${e.standPos.z})`
+        : e.samplePos
+          ? `sample=(${e.samplePos.x},${e.samplePos.y},${e.samplePos.z})`
+          : "";
+      lines.push(`  - #${e.entryId} ${e.classname} "${e.targetname}" ${coord}${tags.length ? ` [${tags.join(" | ")}]` : ""}`);
+    }
+  }
+
+  if (blueprint.preconditionChecklist.length > 0) {
+    lines.push("", `=== Mandatory StartDisabled=1 Precondition Chains (${blueprint.preconditionChecklist.length}) ===`);
+    for (const p of blueprint.preconditionChecklist) {
+      lines.push(`  - #${p.entryId} (${p.componentId || "unmapped"}) ${p.classname} "${p.targetname}" <- MUST unlock via [${p.enablerNames.join(", ")}] BEFORE testing`);
+    }
+  }
+
+  return lines.join("\n");
+}
+
+/**
+ * Validate a structured `e2e-playbook-plan.json` (schema `ai-hammer-e2e-playbook-plan-v1`)
+ * against the map's mechanism dossier and L1 I/O graph.
+ */
+function containsEntityId(text, rawId) {
+  const id = String(rawId || "").trim();
+  if (!id || !text) return false;
+  const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^0-9A-Za-z_])#?${escaped}(?:$|[^0-9A-Za-z_])`).test(String(text));
+}
+
+function containsTargetnameToken(text, rawName) {
+  const name = String(rawName || "").trim().toLowerCase();
+  if (!name || !text) return false;
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^0-9a-z_])${escaped}(?:$|[^0-9a-z_])`, "i").test(String(text));
+}
+
+export function validatePlaybookPlan({
+  plan,
+  dossier,
+  ioGraph,
+  deadLeftovers = [],
+  expectedMapName = null,
+  maxUncoupledDistU = MAX_UNCOUPLED_MERGE_DIST_U,
+} = {}) {
+  const errors = [];
+  const warnings = [];
+
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) {
+    return { ok: false, errors: ["Plan must be a JSON object"], warnings, stats: null };
+  }
+  if (String(plan.schema || "").trim() !== PLAYBOOK_PLAN_SCHEMA) {
+    errors.push(`Plan schema must be '${PLAYBOOK_PLAN_SCHEMA}' (got '${plan.schema ?? ""}')`);
+  }
+  if (expectedMapName) {
+    const planMap = String(plan.map || "").trim();
+    if (!planMap || planMap.toLowerCase() !== String(expectedMapName).trim().toLowerCase()) {
+      errors.push(`Plan map mismatch: expected '${expectedMapName}', got '${plan.map ?? ""}'`);
+    }
+  }
+  const playbooks = Array.isArray(plan.playbooks) ? plan.playbooks : [];
+  if (playbooks.length === 0) {
+    errors.push("Plan must declare a non-empty playbooks[] array");
+  }
+
+  const summaryById = new Map((dossier?.summary || []).map((c) => [c.componentId, c]));
+  const deadSet = new Set(
+    (deadLeftovers || []).map((d) => String(typeof d === "string" ? d : d?.componentId || "").trim()).filter(Boolean)
+  );
+  // Fail-Closed: plan.deadLeftovers CANNOT self-exempt live components absent from objective integrity-triage deadLeftovers
+  for (const s of (Array.isArray(plan.deadLeftovers) ? plan.deadLeftovers : [])) {
+    const cid = String(typeof s === "string" ? s : s?.componentId || "").trim();
+    if (cid && !deadSet.has(cid)) {
+      errors.push(
+        `Plan declares unverified deadLeftover componentId '${cid}' not present in objective integrity-triage.json`
+      );
+    }
+  }
+
+  // Build component-level undirected adjacency from I/O edges so genuinely coupled components can merge cleanly
+  const entryById = new Map((ioGraph?.liveEntries || []).map((e) => [String(e.entryId), e]));
+  const compByNodeId = new Map();
+  for (const [cid, det] of Object.entries(dossier?.detailsById || {})) {
+    for (const m of det?.members || []) {
+      if (m?.id) compByNodeId.set(String(m.id), cid);
+    }
+  }
+  const compAdj = new Map();
+  const addCompEdge = (a, b) => {
+    if (!a || !b || a === b) return;
+    if (!compAdj.has(a)) compAdj.set(a, new Set());
+    if (!compAdj.has(b)) compAdj.set(b, new Set());
+    compAdj.get(a).add(b);
+    compAdj.get(b).add(a);
+  };
+  for (const e of (ioGraph?.liveEntries || [])) {
+    if (!e.componentId) continue;
+    for (const eid of (e.enablerEntryIds || [])) {
+      const src = entryById.get(String(eid));
+      if (src?.componentId) addCompEdge(e.componentId, src.componentId);
+    }
+    for (const s of (e.sinks || [])) {
+      const targetId = s?.nodeId ?? s?.targetId;
+      const targetComp = targetId
+        ? (entryById.get(String(targetId))?.componentId || compByNodeId.get(String(targetId)) || null)
+        : null;
+      if (targetComp) addCompEdge(e.componentId, targetComp);
+    }
+  }
+
+  const seenIds = new Set();
+  const coveredComponents = new Set();
+  const compToPlaybooks = new Map();
+  let multiCompCount = 0;
+
+  for (let i = 0; i < playbooks.length; i++) {
+    const pb = playbooks[i];
+    const pid = String(pb?.id || "").trim();
+    if (!pid) {
+      errors.push(`playbooks[${i}] missing non-empty id`);
+      continue;
+    }
+    if (seenIds.has(pid)) {
+      errors.push(`Duplicate playbook id '${pid}' in plan`);
+    }
+    seenIds.add(pid);
+
+    if (!String(pb?.name || "").trim()) {
+      errors.push(`Playbook '${pid}' missing non-empty name`);
+    }
+    if (!String(pb?.roomOrUnit || "").trim()) {
+      errors.push(`Playbook '${pid}' missing non-empty roomOrUnit (must identify the independent room/minigame)`);
+    }
+    const phases = Array.isArray(pb?.stateMachinePhases) ? pb.stateMachinePhases.filter((x) => String(x || "").trim()) : [];
+    if (phases.length === 0) {
+      errors.push(`Playbook '${pid}' missing non-empty stateMachinePhases[]`);
+    }
+
+    const cids = Array.isArray(pb?.componentIds)
+      ? [...new Set(pb.componentIds.map((x) => String(x || "").trim()).filter(Boolean))]
+      : [];
+    for (const cid of cids) {
+      if (!summaryById.has(cid)) {
+        errors.push(`Playbook '${pid}' references unknown componentId '${cid}'`);
+      } else {
+        coveredComponents.add(cid);
+        if (!compToPlaybooks.has(cid)) compToPlaybooks.set(cid, []);
+        compToPlaybooks.get(cid).push(pb);
+      }
+    }
+
+    if (cids.length > 1) {
+      multiCompCount++;
+      let maxDist = 0;
+      let anyUncoupledFarPair = false;
+      for (let a = 0; a < cids.length; a++) {
+        for (let b = a + 1; b < cids.length; b++) {
+          const ca = summaryById.get(cids[a]);
+          const cb = summaryById.get(cids[b]);
+          const coupled = Boolean(compAdj.get(cids[a])?.has(cids[b]));
+          if (coupled) continue;
+          if (ca?.centroid && cb?.centroid) {
+            const d = Math.hypot(
+              ca.centroid.x - cb.centroid.x,
+              ca.centroid.y - cb.centroid.y,
+              ca.centroid.z - cb.centroid.z
+            );
+            if (d > maxDist) maxDist = d;
+            if (d > maxUncoupledDistU) anyUncoupledFarPair = true;
+          }
+        }
+      }
+      if (anyUncoupledFarPair && !String(pb?.mergeReason || "").trim()) {
+        errors.push(
+          `Playbook '${pid}' merges uncoupled components [${cids.join(",")}] spanning ${Math.round(maxDist)}u (> ${maxUncoupledDistU}u) without mergeReason — split into independent units or justify`
+        );
+      }
+    }
+  }
+
+  const allLiveComponents = (dossier?.summary || [])
+    .map((c) => c.componentId)
+    .filter((cid) => !deadSet.has(cid));
+  const uncoveredComponents = allLiveComponents.filter((cid) => !coveredComponents.has(cid));
+  if (uncoveredComponents.length > 0) {
+    errors.push(`Plan leaves ${uncoveredComponents.length} live component(s) uncovered: ${uncoveredComponents.slice(0, 8).join(", ")}`);
+  }
+
+  // Validate preDeclaredWaivers (Fail-Closed: require non-empty reason and valid entryId or targetname)
+  const waivedEntryIds = new Set();
+  const waivedNames = new Set();
+  for (let i = 0; i < (Array.isArray(plan.preDeclaredWaivers) ? plan.preDeclaredWaivers.length : 0); i++) {
+    const w = plan.preDeclaredWaivers[i];
+    const wid = String(w?.entryId || "").trim();
+    const wname = String(w?.targetname || "").trim().toLowerCase();
+    const wreason = String(w?.reason || "").trim();
+    if (!wid && !wname) {
+      errors.push(`plan.preDeclaredWaivers[${i}] must specify entryId or targetname`);
+      continue;
+    }
+    if (!wreason) {
+      errors.push(`plan.preDeclaredWaivers[${i}] ('${wid || wname}') is missing a non-empty reason`);
+      continue;
+    }
+    if (wid) waivedEntryIds.add(wid);
+    if (wname) waivedNames.add(wname);
+  }
+
+  // Verify every non-auto StartDisabled=1 entry with enablers is acknowledged in its playbook's preconditions
+  const missingPreconditions = [];
+  for (const e of (ioGraph?.liveEntries || [])) {
+    if (!e.initiallyDisabled || e.autoEnabled) continue;
+    const enablerIds = Array.isArray(e.enablerEntryIds) ? e.enablerEntryIds.map(String) : [];
+    const directIds = Array.isArray(e.enabledBy) ? e.enabledBy.map(String) : [];
+    const effectiveEnablers = enablerIds.length > 0 ? enablerIds : directIds;
+    if (effectiveEnablers.length === 0) continue;
+    if (waivedEntryIds.has(String(e.entryId))) continue;
+    if (e.targetname && waivedNames.has(e.targetname.toLowerCase())) continue;
+    if (e.componentId && deadSet.has(e.componentId)) continue;
+
+    const candidatePlaybooks = e.componentId ? (compToPlaybooks.get(e.componentId) || []) : playbooks;
+    const acknowledged = candidatePlaybooks.some((pb) => {
+      const preList = Array.isArray(pb.preconditions) ? pb.preconditions : [];
+      if (preList.some((p) => {
+        if (p && typeof p === "object") {
+          const peid = String(p.entryId || "").trim();
+          const pen = String(p.enablerEntryId || "").trim();
+          if (peid && peid === String(e.entryId)) return true;
+          if (pen && effectiveEnablers.includes(pen)) return true;
+        }
+        const text = typeof p === "string" ? p : JSON.stringify(p);
+        return containsEntityId(text, e.entryId)
+          || containsTargetnameToken(text, e.targetname)
+          || effectiveEnablers.some((eid) => containsEntityId(text, eid));
+      })) {
+        return true;
+      }
+      const phasesText = (Array.isArray(pb.stateMachinePhases) ? pb.stateMachinePhases : []).join(" ");
+      return effectiveEnablers.some((eid) => {
+        const src = entryById.get(eid);
+        return containsEntityId(phasesText, eid) || containsTargetnameToken(phasesText, src?.targetname);
+      });
+    });
+
+    if (!acknowledged) {
+      missingPreconditions.push({
+        entryId: e.entryId,
+        componentId: e.componentId || null,
+        targetname: e.targetname || "(anon)",
+        enablerEntryIds: effectiveEnablers,
+      });
+    }
+  }
+  if (missingPreconditions.length > 0) {
+    const preview = missingPreconditions
+      .slice(0, 5)
+      .map((p) => `#${p.entryId}(${p.targetname}<-${p.enablerEntryIds.join("/")})`)
+      .join(", ");
+    errors.push(
+      `Plan omits ${missingPreconditions.length} StartDisabled=1 precondition chain(s): ${preview}`
+    );
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    warnings,
+    stats: {
+      playbooksCount: playbooks.length,
+      multiComponentPlaybooks: multiCompCount,
+      totalLiveComponents: allLiveComponents.length,
+      coveredLiveComponents: allLiveComponents.length - uncoveredComponents.length,
+      missingPreconditionsCount: missingPreconditions.length,
+    },
   };
 }
