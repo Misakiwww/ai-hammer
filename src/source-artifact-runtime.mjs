@@ -98,16 +98,38 @@ function auditNutSource(scriptRelPath, sourceText) {
     let autoSpec = null;
 
     if (!hasDynamicCreate && !hasLoopOrThink) {
-      if (/SetHealth\s*\(/i.test(body) && /activator/i.test(body)) {
+      const setModelMatch = /SetModel\s*\(\s*"([^"]+)"\s*\)/i.exec(body);
+      const setMaxHpNum = /SetMaxHealth\s*\(\s*(\d+)\s*\)/i.exec(body);
+      const setHpNum = /SetHealth\s*\(\s*(\d+)\s*\)/i.exec(body);
+      const entFireMatch = /EntFire\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"(?:\s*,\s*"([^"]*)")?(?:\s*,\s*([0-9.]+))?\s*\)/i.exec(body);
+      const chatAllMatch = /ScriptPrintMessageChatAll\s*\(\s*"([^"]*)"\s*\)/i.exec(body);
+
+      if (setModelMatch && /activator/i.test(body)) {
+        kind = "AUTO_PORTABLE";
+        autoSpec = { op: "activator_model_swap", model: setModelMatch[1] };
+      } else if (setHpNum && /activator/i.test(body)) {
+        kind = "AUTO_PORTABLE";
+        autoSpec = setMaxHpNum
+          ? { op: "set_max_health", value: Number(setMaxHpNum[1]), setHealth: Number(setHpNum[1]) }
+          : { op: "set_health", value: Number(setHpNum[1]) };
+      } else if (/SetHealth\s*\(/i.test(body) && /activator/i.test(body)) {
         kind = "AUTO_PORTABLE";
         autoSpec = {
           op: "add_health",
           setMaxHealth: /SetMaxHealth\s*\(/i.test(body),
         };
-      } else if (/ScriptPrintMessageChatAll\s*\(\s*"([^"]*)"\s*\)/i.test(body)) {
-        const msg = /ScriptPrintMessageChatAll\s*\(\s*"([^"]*)"\s*\)/i.exec(body)[1];
+      } else if (chatAllMatch) {
         kind = "AUTO_PORTABLE";
-        autoSpec = { op: "chat_all", message: msg };
+        autoSpec = { op: "chat_all", message: chatAllMatch[1] };
+      } else if (entFireMatch) {
+        kind = "AUTO_PORTABLE";
+        autoSpec = {
+          op: "ent_fire",
+          target: entFireMatch[1],
+          input: entFireMatch[2],
+          param: entFireMatch[3] ?? "",
+          delay: entFireMatch[4] ? Number(entFireMatch[4]) : 0,
+        };
       }
     }
 
@@ -159,6 +181,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     const iMagnitude = Number(pm.get("imagnitude")?.value ?? "0") || 0;
     const iRadiusOverride = Number(pm.get("iradiusoverride")?.value ?? "0") || 0;
     const attach1 = (pm.get("attach1")?.value ?? "").trim();
+    const laserTarget = (pm.get("lasertarget")?.value ?? "").trim();
     const vscripts = (pm.get("vscripts")?.value ?? "").trim().split(/\s+/).filter(Boolean);
 
     const connections = [];
@@ -184,7 +207,7 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     const rec = {
       id, classname, targetname, targetnameLower, parentname, parentnameLower: parentname.toLowerCase(),
       filtername, filternameLower: filtername.toLowerCase(), origin, damage,
-      filterteam, negated, iMagnitude, iRadiusOverride, attach1, attach1Lower: attach1.toLowerCase(), vscripts, connections,
+      filterteam, negated, iMagnitude, iRadiusOverride, attach1, attach1Lower: attach1.toLowerCase(), laserTarget, vscripts, connections,
     };
     entities.push(rec);
     if (targetnameLower) {
@@ -611,12 +634,38 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
             }
           }
         }
+        let lockBranchName = null;
+        for (const c of [...(btn.connections || []), ...(ui.connections || [])]) {
+          if (c.inputLower === "setvalue" || c.inputLower === "setvaluetest" || c.inputLower === "toggle" || c.inputLower === "test") {
+            const lb = (byName.get(c.targetLower) ?? []).find((t) => t.classname === "logic_branch" && t.targetname);
+            if (lb) {
+              lockBranchName = lb.targetname;
+              break;
+            }
+          }
+        }
+        if (!lockBranchName) {
+          for (const { from, edge } of [
+            ...(incomingByTarget.get(btn.targetnameLower) ?? []),
+            ...(incomingByTarget.get(ui.targetnameLower) ?? []),
+          ]) {
+            if (
+              from.classname === "logic_branch" &&
+              from.targetname &&
+              (edge.inputLower === "lock" || edge.inputLower === "unlock" || edge.inputLower === "disable" || edge.inputLower === "enable")
+            ) {
+              lockBranchName = from.targetname;
+              break;
+            }
+          }
+        }
         driveSpec = {
           physboxName: phys.targetname,
           driveButton: btn.targetname,
           entryKind,
           driveRelay: res.relayName || "",
           driveUi: ui.targetname,
+          ...(lockBranchName ? { lockBranchName } : {}),
           flightLift: hasAttack2Axis,
           anchorDriver: !hasAttack2Axis,
           blockThrusters: [...blockThrusters].sort(),
@@ -680,25 +729,62 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
     });
   }
 
-  // Q40: Map-agnostic game_ui PressedMoveLeft/PressedMoveRight strafe bridge discovery
+  // Q40: Map-agnostic game_ui PressedMoveLeft/PressedMoveRight/PressedForward/PressedBack strafe bridge discovery
   const gameUiStrafeBridges = {};
   for (const ui of entities) {
     if (ui.classname !== "game_ui" || !ui.targetname) continue;
     const leftActions = [];
     const rightActions = [];
+    const forwardActions = [];
+    const backActions = [];
     for (const c of ui.connections || []) {
       if (c.outputLower === "pressedmoveleft") {
         leftActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
       } else if (c.outputLower === "pressedmoveright") {
         rightActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
+      } else if (c.outputLower === "pressedforward") {
+        forwardActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
+      } else if (c.outputLower === "pressedback") {
+        backActions.push({ target: c.target, input: c.input, param: c.param, delay: c.delay });
       }
     }
-    if (leftActions.length > 0 || rightActions.length > 0) {
-      gameUiStrafeBridges[ui.targetnameLower] = {
+    if (leftActions.length > 0 || rightActions.length > 0 || forwardActions.length > 0 || backActions.length > 0) {
+      const bridge = {
         uiName: ui.targetname,
         leftActions,
         rightActions,
       };
+      if (forwardActions.length > 0) bridge.forwardActions = forwardActions;
+      if (backActions.length > 0) bridge.backActions = backActions;
+      if (ui.parentname) bridge.seatTarget = ui.parentname;
+      gameUiStrafeBridges[ui.targetnameLower] = bridge;
+    }
+  }
+
+  // Declarative env_laser damage bridge discovery (for CS:GO env_laser entities with damage > 0)
+  const laserDamageBridges = [];
+  const seenLaserNames = new Set();
+  for (const ent of entities) {
+    if (ent.classname !== "env_laser" || !ent.targetname) continue;
+    const rawDmg = Number(ent.damage ?? 0);
+    const targetName = (ent.laserTarget || "").trim();
+    if (!(rawDmg > 0) || !targetName) continue;
+    if (seenLaserNames.has(ent.targetnameLower)) continue;
+    seenLaserNames.add(ent.targetnameLower);
+    laserDamageBridges.push({
+      laserName: ent.targetname,
+      targetName,
+      damage: rawDmg,
+      radius: 6,
+    });
+  }
+
+  const unresolvedVscriptFunctions = [];
+  for (const scAudit of vscriptAudit) {
+    for (const fn of scAudit.functions ?? []) {
+      if (fn.classification !== "AUTO_PORTABLE") {
+        unresolvedVscriptFunctions.push({ script: scAudit.script, functionName: fn.name });
+      }
     }
   }
 
@@ -719,10 +805,12 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       gameUiVehicleCount: Object.keys(gameUiVehicles).length,
       gameUiStrafeBridgeCount: Object.keys(gameUiStrafeBridges).length,
       projectileExplodeCount: projectileExplode.length,
+      laserDamageBridgeCount: laserDamageBridges.length,
     },
     sinkAnchors,
     implicitTagEdges,
     vscriptAudit,
+    unresolvedVscriptFunctions,
     runtimeConfig: {
       triggerHurts,
       speedmodNames,
@@ -733,7 +821,9 @@ export function discoverArtifactsAndAnchors(vmfInput, { vscriptDir = null } = {}
       gameUiVehicles,
       gameUiStrafeBridges,
       projectileExplode,
+      ...(laserDamageBridges.length > 0 ? { laserDamageBridges } : {}),
       vscripts: autoVscriptFuncs,
+      ...(Object.keys(autoVscriptFuncs).length > 0 ? { scriptedFunctions: autoVscriptFuncs } : {}),
     },
   };
 }

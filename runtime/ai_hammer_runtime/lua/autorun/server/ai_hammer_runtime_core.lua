@@ -34,8 +34,11 @@ local VEHICLE_STATE = {}
 local VEHICLE_LAST_USE = {}
 local VEHICLE_LAST_USE_KEY = {}
 local STRAFE_ACTIVE_UI = {}
+local STRAFE_ENTERED_AT = {}
 local STRAFE_LAST_LEFT = {}
 local STRAFE_LAST_RIGHT = {}
+local STRAFE_LAST_FWD = {}
+local STRAFE_LAST_BACK = {}
 local SCRIPT_PICK_POOLS = {}
 local SCRIPT_COUNTERS = {}
 local SCRIPT_ONCE_FLAGS = {}
@@ -168,9 +171,19 @@ local function exitGameUiVehicle(ply, opts)
 
     if st.buttonName and st.buttonName ~= "" then
         local bname = st.buttonName
+        local lbname = st.lockBranchName
         local delay = (st.entryKind == "trigger") and 2.0 or 0.05
         local inpName = (st.entryKind == "trigger") and "Enable" or "Unlock"
         timer.Simple(delay, function()
+            if isstring(lbname) and lbname ~= "" then
+                local lb = ents.FindByName(lbname)[1]
+                if IsValid(lb) then
+                    local locked = lb:GetInternalVariable("m_bInValue")
+                    if locked == true or tonumber(locked) == 1 then
+                        return
+                    end
+                end
+            end
             for _, b in ipairs(ents.FindByName(bname)) do
                 if IsValid(b) then b:Fire(inpName, "", 0) end
             end
@@ -211,8 +224,11 @@ local function clearPlayerState(ply)
     LAST_ATTACK2[ply] = nil
     VEHICLE_LAST_USE_KEY[ply] = nil
     STRAFE_ACTIVE_UI[ply] = nil
+    STRAFE_ENTERED_AT[ply] = nil
     STRAFE_LAST_LEFT[ply] = nil
     STRAFE_LAST_RIGHT[ply] = nil
+    STRAFE_LAST_FWD[ply] = nil
+    STRAFE_LAST_BACK[ply] = nil
 end
 
 local function executeAction(act, ply)
@@ -394,6 +410,7 @@ local function enterGameUiVehicleDriver(ply, vspec)
         kind = "drive",
         physboxName = vspec.physboxName,
         buttonName = vspec.driveButton,
+        lockBranchName = vspec.lockBranchName,
         entryKind = vspec.entryKind or "button",
         hatchDoors = vspec.hatchDoors,
         uiName = vspec.driveUi,
@@ -712,16 +729,53 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
         if bspec then
             if inp == "activate" and IsValid(activator) and activator:IsPlayer() then
                 STRAFE_ACTIVE_UI[activator] = bspec
+                STRAFE_ENTERED_AT[activator] = CurTime()
+                if isstring(bspec.seatTarget) and bspec.seatTarget ~= "" then
+                    activator:SetCollisionGroup(COLLISION_GROUP_IN_VEHICLE)
+                end
             elseif inp == "deactivate" then
                 if IsValid(activator) and activator:IsPlayer() then
                     STRAFE_ACTIVE_UI[activator] = nil
+                    STRAFE_ENTERED_AT[activator] = nil
                     STRAFE_LAST_LEFT[activator] = nil
                     STRAFE_LAST_RIGHT[activator] = nil
+                    STRAFE_LAST_FWD[activator] = nil
+                    STRAFE_LAST_BACK[activator] = nil
+                    activator:SetCollisionGroup(COLLISION_GROUP_PLAYER)
+                    activator:RemoveFlags(FL_ATCONTROLS)
+                    applySpeedMod(activator, 1)
                 else
+                    for p, _ in pairs(STRAFE_ACTIVE_UI) do
+                        if IsValid(p) then
+                            p:SetCollisionGroup(COLLISION_GROUP_PLAYER)
+                            p:RemoveFlags(FL_ATCONTROLS)
+                            applySpeedMod(p, 1)
+                        end
+                    end
                     table.Empty(STRAFE_ACTIVE_UI)
+                    table.Empty(STRAFE_ENTERED_AT)
                     table.Empty(STRAFE_LAST_LEFT)
                     table.Empty(STRAFE_LAST_RIGHT)
+                    table.Empty(STRAFE_LAST_FWD)
+                    table.Empty(STRAFE_LAST_BACK)
                 end
+            end
+        end
+    end
+    if cls == "player" and inp == "clearparent" and IsValid(ent) and ent:IsPlayer() and STRAFE_ACTIVE_UI[ent] then
+        local oldSpec = STRAFE_ACTIVE_UI[ent]
+        STRAFE_ACTIVE_UI[ent] = nil
+        STRAFE_ENTERED_AT[ent] = nil
+        STRAFE_LAST_LEFT[ent] = nil
+        STRAFE_LAST_RIGHT[ent] = nil
+        STRAFE_LAST_FWD[ent] = nil
+        STRAFE_LAST_BACK[ent] = nil
+        ent:SetCollisionGroup(COLLISION_GROUP_PLAYER)
+        ent:RemoveFlags(FL_ATCONTROLS)
+        applySpeedMod(ent, 1)
+        if oldSpec and oldSpec.uiName then
+            for _, u in ipairs(ents.FindByName(oldSpec.uiName)) do
+                if IsValid(u) then u:Fire("Deactivate", "", 0, ent, ent) end
             end
         end
     end
@@ -1030,6 +1084,36 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                                 end
                             end
                         end
+                    elseif op == "linear_remap_teleport" then
+                        if IsValid(actActivator) then
+                            local fromEnt = isstring(act.fromEntity) and ents.FindByName(act.fromEntity)[1] or nil
+                            local toEnt = isstring(act.toEntity) and ents.FindByName(act.toEntity)[1] or nil
+                            local destFromEnt = isstring(act.destFromEntity) and ents.FindByName(act.destFromEntity)[1] or nil
+                            local destToEnt = isstring(act.destToEntity) and ents.FindByName(act.destToEntity)[1] or nil
+                            if IsValid(fromEnt) and IsValid(toEnt) and IsValid(destFromEnt) and IsValid(destToEnt) then
+                                local axis = string.lower(tostring(act.axis or "y"))
+                                local aPos = fromEnt:GetPos()
+                                local bPos = toEnt:GetPos()
+                                local cPos = destFromEnt:GetPos()
+                                local dPos = destToEnt:GetPos()
+                                local curPos = actActivator:GetPos()
+                                local function axisVal(v)
+                                    if axis == "x" then return v.x
+                                    elseif axis == "z" then return v.z
+                                    else return v.y end
+                                end
+                                local a, b, c, d, x = axisVal(aPos), axisVal(bPos), axisVal(cPos), axisVal(dPos), axisVal(curPos)
+                                local mapped = (math.abs(b - a) > 1e-4) and ((x - a) / (b - a) * (d - c) + c) or c
+                                local targetPos = Vector(cPos.x, cPos.y, cPos.z)
+                                if axis == "x" then targetPos.x = mapped
+                                elseif axis == "z" then targetPos.z = mapped
+                                else targetPos.y = mapped end
+                                actActivator:SetPos(targetPos)
+                                if act.resetVelocity ~= false and actActivator:IsPlayer() then
+                                    actActivator:SetLocalVelocity(Vector(0, 0, 0))
+                                end
+                            end
+                        end
                     elseif op == "explode_at_caller" then
                         local srcEnt = (act.useSelf and IsValid(actEnt)) and actEnt or (IsValid(actCaller) and actCaller or actEnt)
                         if IsValid(srcEnt) then
@@ -1313,6 +1397,92 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
                         if isstring(act.chatMessage) and act.chatMessage ~= "" then
                             broadcastChat(substArgs(act.chatMessage))
                         end
+                    elseif op == "fire_parent_owner" then
+                        local cur = actCaller
+                        local ownerPly = nil
+                        for _ = 1, 4 do
+                            if not IsValid(cur) then break end
+                            local o = isfunction(cur.GetOwner) and cur:GetOwner() or nil
+                            if IsValid(o) and o:IsPlayer() then
+                                ownerPly = o
+                                break
+                            end
+                            cur = isfunction(cur.GetParent) and cur:GetParent() or nil
+                        end
+                        if not IsValid(ownerPly) and IsValid(actActivator) and actActivator:IsPlayer() then
+                            ownerPly = actActivator
+                        end
+                        if IsValid(ownerPly) and isstring(act.target) and act.target ~= "" then
+                            local inpName = tostring(act.input or "Trigger")
+                            local paramStr = tostring(act.param or "")
+                            for _, tEnt in ipairs(ents.FindByName(act.target)) do
+                                if IsValid(tEnt) then
+                                    tEnt:Fire(inpName, paramStr, 0, ownerPly, actCaller or actEnt)
+                                end
+                            end
+                        end
+                    elseif op == "random_grid_origin" then
+                        local argKey = tostring(rawArgs[1] or "")
+                        local tgt = (istable(act.argTargets) and act.argTargets[argKey]) or act.target or ""
+                        local base = act.baseOrigin
+                        if tgt ~= "" and istable(base) then
+                            local gx = math.random(tonumber(act.minX) or 0, tonumber(act.maxX) or 0) * (tonumber(act.stepX) or 64)
+                            local gy = math.random(tonumber(act.minY) or 0, tonumber(act.maxY) or 0) * (tonumber(act.stepY) or 64)
+                            local pos = Vector((tonumber(base[1]) or 0) + gx, (tonumber(base[2]) or 0) + gy, tonumber(base[3]) or 0)
+                            for _, e in ipairs(ents.FindByName(tgt)) do
+                                if IsValid(e) then e:SetPos(pos) end
+                            end
+                        end
+                    elseif op == "random_text_pair" then
+                        local pairsList = act.pairs
+                        local targets = act.targets
+                        if istable(pairsList) and #pairsList > 0 and istable(targets) and #targets >= 2 then
+                            local pick = pairsList[math.random(1, #pairsList)]
+                            local dly = tonumber(act.displayDelay) or 0.1
+                            if istable(pick) then
+                                for idx = 1, 2 do
+                                    local tName = targets[idx]
+                                    local msg = tostring(pick[idx] or "")
+                                    if isstring(tName) and tName ~= "" then
+                                        for _, e in ipairs(ents.FindByName(tName)) do
+                                            if IsValid(e) then
+                                                e:SetKeyValue("message", msg)
+                                                e:Fire("Display", "", dly, actActivator, actCaller)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    elseif op == "random_distinct_pair_unlock" then
+                        local items = act.items
+                        local targets = act.textTargets
+                        if istable(items) and #items >= 2 and istable(targets) and #targets >= 2 then
+                            local i1 = math.random(1, #items)
+                            local i2 = math.random(1, #items - 1)
+                            if i2 >= i1 then i2 = i2 + 1 end
+                            local dly = tonumber(act.displayDelay) or 0.1
+                            local chosen = { items[i1], items[i2] }
+                            for idx = 1, 2 do
+                                local it = chosen[idx]
+                                local tName = targets[idx]
+                                if istable(it) then
+                                    if isstring(it.unlockTarget) and it.unlockTarget ~= "" then
+                                        for _, b in ipairs(ents.FindByName(it.unlockTarget)) do
+                                            if IsValid(b) then b:Fire("Unlock", "", dly, actActivator, actCaller) end
+                                        end
+                                    end
+                                    if isstring(tName) and tName ~= "" then
+                                        for _, e in ipairs(ents.FindByName(tName)) do
+                                            if IsValid(e) then
+                                                e:SetKeyValue("message", tostring(it.text or ""))
+                                                e:Fire("Display", "", dly, actActivator, actCaller)
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     elseif op == "chat_all" then
                         local msg = act.message
                         if istable(act.argMessages) then
@@ -1383,14 +1553,23 @@ hook.Add("AcceptInput", "AIHammerRuntime_AcceptInput", function(ent, inputName, 
 end)
 
 -- 2. PlayerCanPickupWeapon + WeaponEquip: preserve original map weapon targetname across gamemode SWEP replacements
+--    and strip Source 1 point_template `&NNNN` fixup suffixes (e.g. `bedwars_red_instance_knife&0836`).
+local function lookupTemplateKey(tbl, rawName)
+    if not istable(tbl) or not isstring(rawName) or rawName == "" then return nil end
+    if tbl[rawName] ~= nil then return tbl[rawName] end
+    local stripped = string.gsub(rawName, "&%d+$", "")
+    if stripped ~= rawName and tbl[stripped] ~= nil then return tbl[stripped] end
+    return nil
+end
+
 hook.Add("PlayerCanPickupWeapon", "AIHammerRuntime_TrackPickupName", function(ply, wep)
     local cfg = getActiveConfig()
     if not cfg or not IsValid(ply) or not IsValid(wep) then return end
     local wname = wep:GetName() or ""
     if wname == "" then return end
-    if (cfg.weaponPickups and cfg.weaponPickups[wname])
-        or (cfg.gameUiAttack2 and cfg.gameUiAttack2[wname])
-        or (cfg.weaponAuras and cfg.weaponAuras[wname]) then
+    if lookupTemplateKey(cfg.weaponPickups, wname)
+        or lookupTemplateKey(cfg.gameUiAttack2, wname)
+        or lookupTemplateKey(cfg.weaponAuras, wname) then
         ply._aihammer_pending_pickup = { name = wname, time = CurTime() }
     end
 end)
@@ -1405,14 +1584,14 @@ hook.Add("WeaponEquip", "AIHammerRuntime_WeaponEquip", function(wep, ply)
     end
     if wname == "" then return end
 
-    local pickupSpec = cfg.weaponPickups and cfg.weaponPickups[wname]
+    local pickupSpec = lookupTemplateKey(cfg.weaponPickups, wname)
     if pickupSpec then
         for _, act in ipairs(pickupSpec.actions or {}) do
             executeAction(act, ply)
         end
     end
 
-    local atk2Spec = cfg.gameUiAttack2 and cfg.gameUiAttack2[wname]
+    local atk2Spec = lookupTemplateKey(cfg.gameUiAttack2, wname)
     if atk2Spec then
         ply._aihammer_attack2 = {
             weaponName = wname,
@@ -1421,7 +1600,7 @@ hook.Add("WeaponEquip", "AIHammerRuntime_WeaponEquip", function(wep, ply)
         }
     end
 
-    local auraSpec = cfg.weaponAuras and cfg.weaponAuras[wname]
+    local auraSpec = lookupTemplateKey(cfg.weaponAuras, wname)
     if auraSpec then
         ply._aihammer_aura = {
             weaponName = wname,
@@ -1699,31 +1878,92 @@ hook.Add("SetupMove", "AIHammerRuntime_VehicleExitAndStrafe", function(ply, mv)
         VEHICLE_LAST_USE_KEY[ply] = nil
     end
 
-    local bspec = STRAFE_ACTIVE_UI[ply]
+        local bspec = STRAFE_ACTIVE_UI[ply]
     if bspec then
-        local lNow = (mv and mv:KeyDown(IN_MOVELEFT)) or ply:KeyDown(IN_MOVELEFT)
-        local rNow = (mv and mv:KeyDown(IN_MOVERIGHT)) or ply:KeyDown(IN_MOVERIGHT)
-        if lNow ~= (STRAFE_LAST_LEFT[ply] or false) then
-            for _, a in ipairs(bspec.leftActions or {}) do
-                local cmd = lNow and a.input or (string.lower(a.input) == "enable" and "Disable" or nil)
+        local function fireDirActions(actions, pressed)
+            for _, a in ipairs(actions or {}) do
+                local lowIn = string.lower(tostring(a.input or ""))
+                local cmd = nil
+                local dly = tonumber(a.delay) or 0
+                if pressed then
+                    cmd = a.input
+                    if dly > 0 and dly < 0.03 then dly = 0.03 end
+                else
+                    if lowIn == "enable" then
+                        cmd = "Disable"
+                        dly = 0
+                    elseif lowIn == "activate" then
+                        cmd = "Deactivate"
+                        dly = 0
+                    elseif lowIn == "playsound" then
+                        cmd = "StopSound"
+                        dly = 0
+                    end
+                end
                 if cmd then
                     for _, e in ipairs(ents.FindByName(a.target)) do
-                        if IsValid(e) then e:Fire(cmd, a.param or "", 0, ply, ply) end
+                        if IsValid(e) then e:Fire(cmd, pressed and (a.param or "") or "", dly, ply, ply) end
                     end
                 end
             end
+        end
+        -- Sync player seamlessly onto dynamic seat entity (fixes GMod SetParentAttachment freeze)
+        if isstring(bspec.seatTarget) and bspec.seatTarget ~= "" then
+            local seatEnt = ents.FindByName(bspec.seatTarget)[1]
+            if IsValid(seatEnt) then
+                local off = bspec.seatOffset or { 0, 0, -10 }
+                local worldPos = seatEnt:LocalToWorld(Vector(tonumber(off[1]) or 0, tonumber(off[2]) or 0, tonumber(off[3]) or -10))
+                if mv then
+                    mv:SetOrigin(worldPos)
+                    mv:SetVelocity(vector_origin)
+                end
+            end
+        end
+        -- Allow clean IN_USE exit after 0.6s grace period if player wants to dismount
+        local useNow = (mv and mv:KeyDown(IN_USE)) or ply:KeyDown(IN_USE)
+        if useNow and (CurTime() - (STRAFE_ENTERED_AT[ply] or 0)) >= 0.6 and isstring(bspec.seatTarget) then
+            fireDirActions(bspec.leftActions, false)
+            fireDirActions(bspec.rightActions, false)
+            fireDirActions(bspec.forwardActions, false)
+            fireDirActions(bspec.backActions, false)
+            STRAFE_ACTIVE_UI[ply] = nil
+            STRAFE_ENTERED_AT[ply] = nil
+            STRAFE_LAST_LEFT[ply] = nil
+            STRAFE_LAST_RIGHT[ply] = nil
+            STRAFE_LAST_FWD[ply] = nil
+            STRAFE_LAST_BACK[ply] = nil
+            ply:SetParent(nil)
+            ply:SetCollisionGroup(COLLISION_GROUP_PLAYER)
+            ply:RemoveFlags(FL_ATCONTROLS)
+            ply:SetMoveType(MOVETYPE_WALK)
+            applySpeedMod(ply, 1)
+            if bspec.uiName then
+                for _, u in ipairs(ents.FindByName(bspec.uiName)) do
+                    if IsValid(u) then u:Fire("Deactivate", "", 0, ply, ply) end
+                end
+            end
+            if mv then mv:SetOrigin(ply:GetPos() + Vector(0, 0, 48)) end
+            return
+        end
+        local lNow = (mv and mv:KeyDown(IN_MOVELEFT)) or ply:KeyDown(IN_MOVELEFT)
+        local rNow = (mv and mv:KeyDown(IN_MOVERIGHT)) or ply:KeyDown(IN_MOVERIGHT)
+        local fNow = (mv and mv:KeyDown(IN_FORWARD)) or ply:KeyDown(IN_FORWARD)
+        local bNow = (mv and mv:KeyDown(IN_BACK)) or ply:KeyDown(IN_BACK)
+        if lNow ~= (STRAFE_LAST_LEFT[ply] or false) then
+            fireDirActions(bspec.leftActions, lNow)
             STRAFE_LAST_LEFT[ply] = lNow
         end
         if rNow ~= (STRAFE_LAST_RIGHT[ply] or false) then
-            for _, a in ipairs(bspec.rightActions or {}) do
-                local cmd = rNow and a.input or (string.lower(a.input) == "enable" and "Disable" or nil)
-                if cmd then
-                    for _, e in ipairs(ents.FindByName(a.target)) do
-                        if IsValid(e) then e:Fire(cmd, a.param or "", 0, ply, ply) end
-                    end
-                end
-            end
+            fireDirActions(bspec.rightActions, rNow)
             STRAFE_LAST_RIGHT[ply] = rNow
+        end
+        if istable(bspec.forwardActions) and fNow ~= (STRAFE_LAST_FWD[ply] or false) then
+            fireDirActions(bspec.forwardActions, fNow)
+            STRAFE_LAST_FWD[ply] = fNow
+        end
+        if istable(bspec.backActions) and bNow ~= (STRAFE_LAST_BACK[ply] or false) then
+            fireDirActions(bspec.backActions, bNow)
+            STRAFE_LAST_BACK[ply] = bNow
         end
     end
 end)
@@ -1908,6 +2148,71 @@ hook.Add("OnEntityCreated", "AIHammerRuntime_BindProjectileExplode", function(en
     end)
 end)
 
+-- 5b. Generic declarative env_laser damage bridge (fixes CS:GO env_laser damage non-trigger in GMod)
+local LASER_BRIDGE_NEXT_CHECK = {}
+local function applyLaserSegmentDamage(laser, p1, p2, players, dmgAmt, dmgType, halfRadius)
+    local seg = p2 - p1
+    local segLenSqr = seg:LengthSqr()
+    if segLenSqr <= 1 then return end
+    local pad = Vector(halfRadius, halfRadius, halfRadius)
+    for _, ply in ipairs(players) do
+        if IsValid(ply) and ply:Alive() and ply:Team() ~= TEAM_SPECTATOR then
+            local pos = ply:GetPos()
+            local mins, maxs = ply:OBBMins(), ply:OBBMaxs()
+            local center = pos + (mins + maxs) * 0.5
+            local t = math.Clamp((center - p1):Dot(seg) / segLenSqr, 0, 1)
+            local closest = p1 + seg * t
+            local bMin = pos + mins - pad
+            local bMax = pos + maxs + pad
+            if closest.x >= bMin.x and closest.x <= bMax.x
+               and closest.y >= bMin.y and closest.y <= bMax.y
+               and closest.z >= bMin.z and closest.z <= bMax.z then
+                local dmg = DamageInfo()
+                dmg:SetDamage(dmgAmt)
+                dmg:SetDamageType(dmgType)
+                dmg:SetAttacker(laser)
+                dmg:SetInflictor(laser)
+                ply:TakeDamageInfo(dmg)
+            end
+        end
+    end
+end
+
+hook.Add("Think", "AIHammerRuntime_LaserDamageBridges", function()
+    local cfg = getActiveConfig()
+    local bridges = cfg and cfg.laserDamageBridges
+    if not istable(bridges) or #bridges == 0 then return end
+    local players = player.GetAll()
+    if #players == 0 then return end
+    local now = CurTime()
+
+    for idx, spec in ipairs(bridges) do
+        local interval = math.max(0.02, tonumber(spec and spec.interval) or 0.05)
+        if istable(spec) and isstring(spec.laserName) and spec.laserName ~= "" and now >= (LASER_BRIDGE_NEXT_CHECK[idx] or 0) then
+            LASER_BRIDGE_NEXT_CHECK[idx] = now + interval
+            local lasers = ents.FindByName(spec.laserName)
+            local targetPosFixed = istable(spec.targetPos)
+                and Vector(tonumber(spec.targetPos[1]) or 0, tonumber(spec.targetPos[2]) or 0, tonumber(spec.targetPos[3]) or 0)
+                or nil
+            local targetEnts = (not targetPosFixed and isstring(spec.targetName) and spec.targetName ~= "")
+                and ents.FindByName(spec.targetName)
+                or nil
+            local dmgAmt = tonumber(spec.damage) or 100
+            local dmgType = tonumber(spec.damageType) or DMG_ENERGYBEAM
+            local halfRadius = math.max(2, tonumber(spec.radius) or 6)
+            local p2 = targetPosFixed or (targetEnts and IsValid(targetEnts[1]) and targetEnts[1]:GetPos()) or nil
+
+            if p2 then
+                for _, laser in ipairs(lasers) do
+                    if IsValid(laser) and not laser:GetNoDraw() then
+                        applyLaserSegmentDamage(laser, laser:GetPos(), p2, players, dmgAmt, dmgType, halfRadius)
+                    end
+                end
+            end
+        end
+    end
+end)
+
 -- 6. Idempotent cleanup on spawn, death, and round reset
 hook.Add("InitPostEntity", "AIHammerRuntime_LockWeaponsInit", function()
     applyConstrainedWeaponPlacements()
@@ -1929,14 +2234,18 @@ hook.Add("PostCleanupMap", "AIHammerRuntime_ResetRound", function()
     table.Empty(VEHICLE_LAST_USE)
     table.Empty(VEHICLE_LAST_USE_KEY)
     table.Empty(STRAFE_ACTIVE_UI)
+    table.Empty(STRAFE_ENTERED_AT)
     table.Empty(STRAFE_LAST_LEFT)
     table.Empty(STRAFE_LAST_RIGHT)
+    table.Empty(STRAFE_LAST_FWD)
+    table.Empty(STRAFE_LAST_BACK)
     table.Empty(SCRIPT_PICK_POOLS)
     table.Empty(SCRIPT_COUNTERS)
     table.Empty(SCRIPT_ONCE_FLAGS)
     table.Empty(SCRIPT_OWNERS)
     table.Empty(SCRIPT_SAVED_MODELS)
     table.Empty(SCRIPT_ENTITY_HP)
+    table.Empty(LASER_BRIDGE_NEXT_CHECK)
     clearScriptTimers()
     applyConstrainedWeaponPlacements()
     timer.Simple(0.2, function()

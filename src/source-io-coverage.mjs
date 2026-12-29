@@ -1206,6 +1206,18 @@ function matchesSinkEvent(sink, entry, ev) {
       return (ev.inflictorClass === "trigger_hurt" || ev.attackerClass === "trigger_hurt")
         && posNearGeometry(ev.inflictorPos, entry);
     }
+    if (sink.effect === "damage" && entry?.isHealTrigger) {
+      if (ev.kind === "player_heal") {
+        if (sinkName && ev.entName) return ev.entName === sinkName;
+        if (ev.entPos) return posNearGeometry(ev.entPos, entry);
+        return true;
+      }
+      // Legacy fallback for unguarded heal triggers when player is already at full HP (no delta)
+      if (ev.kind === "trigger_touch_attempt" && !entry.guardId) {
+        if (sinkName) return ev.entName === sinkName;
+        return ev.entClass === "trigger_hurt" && posNearGeometry(ev.entPos, entry);
+      }
+    }
     if (sink.effect === "teleport" && ev.kind === "player_teleport") {
       if (sinkName) return ev.entName === sinkName;
       return ev.entClass === "trigger_teleport" && posNearGeometry(ev.entPos, entry);
