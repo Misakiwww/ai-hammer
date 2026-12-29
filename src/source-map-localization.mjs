@@ -80,6 +80,7 @@ export function extractVmfEntityTexts(vmfInput) {
           key: msgPair.key,
           originalText: msgPair.value,
           valueSpan: msgPair.valueSpan,
+          nonAsciiRisk: classname === "point_worldtext",
         });
       }
     }
@@ -124,8 +125,16 @@ export function extractVmfEntityTexts(vmfInput) {
 /**
  * Apply translations to VMF entity texts losslessly via span replacement.
  * `translations` may be a plain `{ [originalText]: translatedText }` map or a `(text, entry) => translated` function.
+ *
+ * When `skipPointWorldtextNonAscii` is `true`, non-ASCII translations targeting `point_worldtext`
+ * are skipped (stock GMod's `point_worldtext` renderer has limited UTF-8 glyph coverage) and
+ * reported transparently in `skippedPointWorldtextNonAscii` + `warnings`.
  */
-export function applyVmfEntityTranslations(vmfInput, translations) {
+export function applyVmfEntityTranslations(
+  vmfInput,
+  translations,
+  { skipPointWorldtextNonAscii = false } = {}
+) {
   const buf = vmfInput instanceof Uint8Array ? vmfInput : Buffer.from(String(vmfInput), "utf8");
   const text = buf.toString("utf8");
   const extracted = extractVmfEntityTexts(buf);
@@ -134,14 +143,36 @@ export function applyVmfEntityTranslations(vmfInput, translations) {
     : (orig) => (translations && Object.hasOwn(translations, orig) ? translations[orig] : null);
 
   const edits = [];
+  const warnings = [];
   let replacedCount = 0;
   let skippedCount = 0;
+  let skippedPointWorldtextNonAscii = 0;
 
   for (const entry of extracted.entries) {
     const nextText = lookup(entry.originalText, entry);
     if (!nextText || typeof nextText !== "string" || nextText === entry.originalText) {
       skippedCount++;
       continue;
+    }
+    const hasNonAscii = /[^\x00-\x7f]/.test(nextText);
+    if (entry.classname === "point_worldtext" && hasNonAscii) {
+      if (skipPointWorldtextNonAscii) {
+        skippedCount++;
+        skippedPointWorldtextNonAscii++;
+        warnings.push({
+          code: "POINT_WORLDTEXT_NON_ASCII_SKIPPED",
+          entityId: entry.entityId,
+          targetname: entry.targetname,
+          originalText: entry.originalText,
+        });
+        continue;
+      }
+      warnings.push({
+        code: "POINT_WORLDTEXT_NON_ASCII_RISK",
+        entityId: entry.entityId,
+        targetname: entry.targetname,
+        originalText: entry.originalText,
+      });
     }
     const safe = escapeVmfValue(nextText);
     if (!safe) {
@@ -175,6 +206,8 @@ export function applyVmfEntityTranslations(vmfInput, translations) {
     totalEntries: extracted.count,
     replacedCount,
     skippedCount,
+    skippedPointWorldtextNonAscii,
+    warnings,
     vmfText: outText,
     bytes: Buffer.from(outText, "utf8"),
   };

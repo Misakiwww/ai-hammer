@@ -61,7 +61,7 @@ export async function evaluateLocalizedSign({
   mimeType = "image/png",
   originalText = "",
   localizedText = "",
-  mapTheme = "jailbreak",
+  mapTheme = "generic",
   highThreshold = 0.85,
   lowThreshold = 0.50,
   apiBase,
@@ -89,7 +89,7 @@ export async function evaluateLocalizedSign({
     questions: {
       natural_chinese: {
         type: "noul",
-        instructions: "Does the localized Chinese text read naturally like native Chinese Jailbreak server slang/signage without stiff translationese?",
+        instructions: `Does the localized Chinese text read naturally like native Chinese ${mapTheme && mapTheme !== "generic" ? `${mapTheme} ` : ""}game map signage without stiff translationese?`,
       },
       readable_no_clip: {
         type: "noul",

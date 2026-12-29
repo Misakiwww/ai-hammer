@@ -92,8 +92,29 @@ export {
   isCsgoDeadPakAsset,
   packAndCompressBsp,
   prepareGmodCompileDir,
+  validateDemoteSidecarForVmf,
   writePackListFile,
 } from "./source-porting-pipeline.mjs";
+export {
+  inspectMp3Header,
+  inspectWavHeader,
+  resolveTargetMp3BitrateKbps,
+  VALID_SOURCE_AUDIO_RATES,
+} from "./formats/audio.mjs";
+export {
+  auditEmbeddedModelsIntegrity,
+  inspectMdlHeader,
+} from "./formats/mdl.mjs";
+export { repairEmptyBrushEntities } from "./porting/empty-brush-repair.mjs";
+export {
+  decodeVisRow,
+  encodeVisRow,
+  reprojectBspVisibilityConservative,
+} from "./porting/bsp-vis-reproject.mjs";
+export {
+  auditAndPruneOversizedVisclusters,
+  demoteTranslucentWorldBrushesToFuncDetail,
+} from "./porting/vvis-geometry-optimizer.mjs";
 
 /**
  * The software's own one-screen description: what it can do, which kernels and

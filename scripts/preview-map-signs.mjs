@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * W5: Pre-pack Jailbreak sign & entity text localization preview generator.
+ * W5: Pre-pack map sign & entity text localization preview generator.
  * NEVER modifies or packs the BSP — produces a side-by-side preview manifest,
  * decoded original-sign thumbnails, a 4-column candidates contact sheet,
  * and a Markdown review sheet for human/visual approval first.
@@ -19,13 +19,13 @@ import { extractBspPakfile } from "../src/source-bsp-decompile.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKSPACE_ROOT = path.resolve(__dirname, "..", "..", "..");
-const GLOSSARY_PATH = path.resolve(__dirname, "..", "data", "jailbreak-localization-glossary.json");
 
 function parseArgs(argv) {
   const args = {};
   for (let i = 2; i < argv.length; i++) {
     if (argv[i] === "--map" && argv[i + 1]) args.map = argv[++i];
     else if (argv[i] === "--map-dir" && argv[i + 1]) args.mapDir = argv[++i];
+    else if (argv[i] === "--glossary" && argv[i + 1]) args.glossary = argv[++i];
   }
   return args;
 }
@@ -190,12 +190,15 @@ function renderCandidateThumbnailsAndSheet(outDir, jobs, contactSheetPath) {
 }
 
 function main() {
-  const { map, mapDir: mapDirArg } = parseArgs(process.argv);
+  const { map, mapDir: mapDirArg, glossary: glossaryArg } = parseArgs(process.argv);
   if (!map) {
-    console.error("Usage: node preview-map-signs.mjs --map <mapName> [--map-dir <dir>]");
+    console.error("Usage: node preview-map-signs.mjs --map <mapName> [--map-dir <dir>] [--glossary <path>]");
     process.exit(1);
   }
-  const glossary = JSON.parse(fs.readFileSync(GLOSSARY_PATH, "utf8"));
+  const glossaryPath = glossaryArg ? path.resolve(glossaryArg) : null;
+  const glossary = glossaryPath && fs.existsSync(glossaryPath)
+    ? JSON.parse(fs.readFileSync(glossaryPath, "utf8"))
+    : { terms: {}, exactPhrases: {}, bannedTranslationese: [] };
   const mapDir = mapDirArg
     ? path.resolve(mapDirArg)
     : path.join(process.env.AI_HAMMER_PORTED_ROOT || path.join(WORKSPACE_ROOT, "Ported-Maps"), map);
@@ -343,13 +346,13 @@ function main() {
     `# ${map} 标牌与文本汉化打包前预审表`,
     "",
     `- 状态：**待人工审核（未修改 BSP）**`,
-    `- 词库基准：\`Source-Editor/ai-hammer/data/jailbreak-localization-glossary.json\``,
+    `- 词库基准：${glossaryPath ? `\`${glossaryPath}\`` : "（未指定外部词库，采用通用提取模式）"}`,
     `- 实体文本数：${textItems.length} ｜ 标牌贴图候选数：${vtfItems.length} ｜ 已解码原图缩略图：${renderJobs.length}`,
     ...(renderJobs.length > 0 ? [`- 候选原图总览拼图：\`sign_preview/candidates_contact_sheet.png\``] : []),
     "",
     "## 一、地图实体文本（game_text / point_worldtext / env_hudhint 等）",
     "",
-    "| 编号 | 实体类 | 原文 | 拟用越狱中文 | 状态 |",
+    "| 编号 | 实体类 | 原文 | 拟用中文 | 状态 |",
     "|---|---|---|---|---|",
     ...(textItems.length
       ? textItems.map((t) => `| ${t.id} | \`${t.classname}\` | ${t.original.replace(/\|/g, "\\|")} | ${t.suggested.replace(/\|/g, "\\|")} | 待确认 |`)
@@ -357,7 +360,7 @@ function main() {
     "",
     "## 二、标牌贴图候选（VTF）",
     "",
-    "| 编号 | VTF 路径 | 尺寸 | 风格档案 | 推测原标牌 | 拟用越狱中文 | 状态 |",
+    "| 编号 | VTF 路径 | 尺寸 | 风格档案 | 推测原标牌 | 拟用中文 | 状态 |",
     "|---|---|---|---|---|---|---|",
     ...(vtfItems.length
       ? vtfItems.map((v) => {
