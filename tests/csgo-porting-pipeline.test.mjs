@@ -26,6 +26,7 @@ import {
   decompressSourceLzma,
   normalizeStaticPropScale,
   inspectMp3Header,
+  resolveTargetMp3BitrateKbps,
   auditAndRepairAudioDirectory,
   auditSoundscapesParticlesAndModels,
   downgradeAdvancedCsgoVmt,
@@ -665,19 +666,50 @@ test("Stage 2 porting extensions: Displacement VMF block, LZMA sprp decompressio
     assert.equal(audit.particleIssues.length, 1);
     assert.equal(audit.soundscapeIssues.length, 1);
 
-    // 5. Real FFmpeg stereo MP3 -> mono 44100Hz transcode (if ffmpeg available on machine)
+    // 5. Real FFmpeg stereo MP3 -> mono 44100Hz transcode without bitrate inflation (if ffmpeg available)
+    assert.equal(resolveTargetMp3BitrateKbps(64), 64);
+    assert.equal(resolveTargetMp3BitrateKbps(63.8), 64);
+    assert.equal(resolveTargetMp3BitrateKbps(48), 48);
+    assert.equal(resolveTargetMp3BitrateKbps(72), 64);
+    assert.equal(resolveTargetMp3BitrateKbps(16), 32);
+    assert.equal(resolveTargetMp3BitrateKbps(192), 128);
+    assert.equal(resolveTargetMp3BitrateKbps(0), 128);
+
     const ffCheck = spawnSync("ffmpeg", ["-version"], { encoding: "utf8" });
     if (ffCheck.status === 0) {
       mkdirSync(join(dir, "sound"), { recursive: true });
       const mp3Path = join(dir, "sound", "click_stereo.mp3");
+      const lowBrPath = join(dir, "sound", "bgm_low_stereo.mp3");
+      const highBrPath = join(dir, "sound", "bgm_high_stereo.mp3");
       spawnSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.2", "-ac", "2", "-ar", "48000", mp3Path]);
+      spawnSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "2", "-ar", "48000", "-b:a", "64k", lowBrPath]);
+      spawnSync("ffmpeg", ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ac", "2", "-ar", "48000", "-b:a", "192k", highBrPath]);
+      const lowBeforeBytes = readFileSync(lowBrPath).length;
+      const highBeforeBytes = readFileSync(highBrPath).length;
       assert.equal(inspectMp3Header(readFileSync(mp3Path)).isStereo, true);
+      assert.equal(inspectMp3Header(readFileSync(lowBrPath)).bitrateKbps, 64);
       const rep = auditAndRepairAudioDirectory(dir, { dryRun: false });
-      assert.equal(rep.issues.length, 1);
-      assert.equal(rep.transcoded.length, 1);
+      assert.equal(rep.issues.length, 3);
+      assert.equal(rep.transcoded.length, 3);
       const after = inspectMp3Header(readFileSync(mp3Path));
       assert.equal(after.isStereo, false);
       assert.equal(after.sampleRate, 44100);
+      const lowAfterBuf = readFileSync(lowBrPath);
+      const lowAfter = inspectMp3Header(lowAfterBuf);
+      assert.equal(lowAfter.isStereo, false);
+      assert.equal(lowAfter.sampleRate, 44100);
+      assert.ok(lowAfter.bitrateKbps > 0 && lowAfter.bitrateKbps <= 64, `expected <=64k, got ${lowAfter.bitrateKbps}k`);
+      assert.ok(lowAfterBuf.length <= Math.ceil(lowBeforeBytes * 1.15), `low-bitrate MP3 inflated: ${lowBeforeBytes} -> ${lowAfterBuf.length}`);
+      const highAfterBuf = readFileSync(highBrPath);
+      const highAfter = inspectMp3Header(highAfterBuf);
+      assert.equal(highAfter.isStereo, false);
+      assert.equal(highAfter.sampleRate, 44100);
+      assert.equal(highAfter.bitrateKbps, 128);
+      assert.ok(highAfterBuf.length < highBeforeBytes, `high-bitrate MP3 should shrink: ${highBeforeBytes} -> ${highAfterBuf.length}`);
+      const lowIssue = rep.issues.find((x) => x.file.endsWith("bgm_low_stereo.mp3"));
+      const highIssue = rep.issues.find((x) => x.file.endsWith("bgm_high_stereo.mp3"));
+      assert.equal(lowIssue?.targetBitrateKbps, 64);
+      assert.equal(highIssue?.targetBitrateKbps, 128);
     }
 
     // 6. Local Steam VPK discovery returns array without throwing

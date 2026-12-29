@@ -10,6 +10,16 @@ import {
   getVtfImageDataRange,
   isVtf75IncompatibleForGmod,
 } from "./formats/vtf.mjs";
+import {
+  inspectMp3Header,
+  inspectWavHeader,
+  resolveTargetMp3BitrateKbps,
+  VALID_SOURCE_AUDIO_RATES,
+} from "./formats/audio.mjs";
+import {
+  auditEmbeddedModelsIntegrity,
+  inspectMdlHeader,
+} from "./formats/mdl.mjs";
 
 export {
   decompressSourceLzma,
@@ -19,6 +29,11 @@ export {
   dxtLevelBytes,
   getVtfImageDataRange,
   isVtf75IncompatibleForGmod,
+  inspectMp3Header,
+  inspectWavHeader,
+  resolveTargetMp3BitrateKbps,
+  auditEmbeddedModelsIntegrity,
+  inspectMdlHeader,
 };
 
 export const PORTING_EXTENSIONS_SCHEMA = "source1-porting-extensions-v1";
@@ -157,60 +172,36 @@ export function normalizeStaticPropScale(prop, { convertScaledToDynamic = false 
 /* 3. Audio (Stereo MP3 / Sample Rate -> FFmpeg) + Soundscape + PCF + MDL49   */
 /* -------------------------------------------------------------------------- */
 
-const VALID_SOURCE_RATES = new Set([11025, 22050, 44100]);
-const MPEG1_RATES = [44100, 48000, 32000, 0];
-const MPEG2_RATES = [22050, 24000, 16000, 0];
-const MPEG25_RATES = [11025, 12000, 8000, 0];
+const VALID_SOURCE_RATES = VALID_SOURCE_AUDIO_RATES;
 
-export function inspectMp3Header(buf) {
-  let off = 0;
-  if (buf.length >= 10 && buf.toString("ascii", 0, 3) === "ID3") {
-    const sz = ((buf[6] & 0x7f) << 21) | ((buf[7] & 0x7f) << 14) | ((buf[8] & 0x7f) << 7) | (buf[9] & 0x7f);
-    off = 10 + sz;
-  }
-  for (let i = off; i + 4 <= Math.min(buf.length, off + 8192); i++) {
-    if (buf[i] === 0xff && (buf[i + 1] & 0xe0) === 0xe0) {
-      const verBits = (buf[i + 1] >> 3) & 0x3;
-      const srBits = (buf[i + 2] >> 2) & 0x3;
-      const chMode = (buf[i + 3] >> 6) & 0x3; // 3 = Single Channel (Mono)
-      const table = verBits === 3 ? MPEG1_RATES : verBits === 2 ? MPEG2_RATES : verBits === 0 ? MPEG25_RATES : null;
-      const sampleRate = table ? table[srBits] : 0;
-      if (sampleRate > 0) {
-        return { valid: true, sampleRate, isStereo: chMode !== 3, channelMode: chMode };
-      }
-    }
-  }
-  return { valid: false, sampleRate: 0, isStereo: false, channelMode: -1 };
-}
-
-export function inspectWavHeader(buf) {
-  if (buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
-    return { valid: false, sampleRate: 0, channels: 0, bitsPerSample: 0 };
-  }
-  let pos = 12;
-  while (pos + 8 <= buf.length) {
-    const id = buf.toString("ascii", pos, pos + 4);
-    const sz = buf.readUInt32LE(pos + 4);
-    if (id === "fmt " && pos + 24 <= buf.length) {
-      return {
-        valid: true,
-        audioFormat: buf.readUInt16LE(pos + 8),
-        channels: buf.readUInt16LE(pos + 10),
-        sampleRate: buf.readUInt32LE(pos + 12),
-        bitsPerSample: buf.readUInt16LE(pos + 22),
-      };
-    }
-    pos += 8 + sz + (sz % 2);
-  }
-  return { valid: false, sampleRate: 0, channels: 0, bitsPerSample: 0 };
+function probeMp3BitrateKbps(filePath, ffprobePath) {
+  const r = spawnSync(
+    ffprobePath,
+    ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=bit_rate:format=bit_rate", "-of", "json", filePath],
+    { encoding: "utf8" }
+  );
+  if (r.error || r.status !== 0 || !r.stdout) return 0;
+  try {
+    const parsed = JSON.parse(r.stdout);
+    const streamBps = Number(parsed?.streams?.[0]?.bit_rate);
+    if (Number.isFinite(streamBps) && streamBps > 0) return streamBps / 1000;
+    const formatBps = Number(parsed?.format?.bit_rate);
+    if (Number.isFinite(formatBps) && formatBps > 0) return formatBps / 1000;
+  } catch {}
+  return 0;
 }
 
 /**
- * Audit all audio files under `assetDir/sound/` for GMod-hostile stereo MP3s or
- * non-standard sample rates, and optionally transcode them in-place via `ffmpeg`.
+ * Audit all audio files under `assetDir/sound/` for GMod-hostile stereo MP3s,
+ * non-standard sample rates, excess bitrates, or embedded album-art covers,
+ * and optionally repair them in-place via `ffmpeg`.
  */
-export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPath = "ffmpeg" } = {}) {
+export function auditAndRepairAudioDirectory(
+  assetDir,
+  { dryRun = true, ffmpegPath = "ffmpeg", ffprobePath = null, maxMp3BitrateKbps = 128, spawnSyncImpl = spawnSync } = {}
+) {
   const soundRoot = join(resolve(assetDir), "sound");
+  const resolvedFfprobe = ffprobePath || (ffmpegPath === "ffmpeg" ? "ffprobe" : ffmpegPath.replace(/ffmpeg(\.exe)?$/i, "ffprobe$1"));
   const issues = [];
   const transcoded = [];
   const failed = [];
@@ -236,21 +227,63 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
       if (lower.endsWith(".mp3")) {
         const info = inspectMp3Header(buf);
         const badRate = info.valid && !VALID_SOURCE_RATES.has(info.sampleRate);
-        if (info.valid && (info.isStereo || badRate)) {
-          issues.push({ file: rel, type: "mp3", isStereo: info.isStereo, sampleRate: info.sampleRate });
+        const sourceBitrateKbps = info.valid
+          ? ((!dryRun ? probeMp3BitrateKbps(full, resolvedFfprobe) : 0) || info.bitrateKbps || 0)
+          : 0;
+        const overBitrate = info.valid && sourceBitrateKbps > maxMp3BitrateKbps + 1;
+        const hasCover = info.valid && Boolean(info.hasEmbeddedCover);
+        const needsTranscode = info.valid && (info.isStereo || badRate || overBitrate);
+        if (needsTranscode || hasCover) {
+          const targetBitrateKbps = resolveTargetMp3BitrateKbps(sourceBitrateKbps, { maxBitrateKbps: maxMp3BitrateKbps });
+          const issue = {
+            file: rel,
+            type: "mp3",
+            isStereo: info.isStereo,
+            sampleRate: info.sampleRate,
+            targetBitrateKbps,
+            hasEmbeddedCover: hasCover,
+          };
+          if (sourceBitrateKbps > 0) issue.sourceBitrateKbps = Math.round(sourceBitrateKbps);
+          issues.push(issue);
           if (!dryRun) {
             const tmpOut = full + ".gmodtmp.mp3";
             try {
-              const r = spawnSync(ffmpegPath, ["-y", "-i", full, "-ac", "1", "-ar", "44100", "-b:a", "128k", tmpOut], { encoding: "utf8" });
-              if (!r.error && r.status === 0 && existsSync(tmpOut)) {
+              let ok = false;
+              let lastErr = null;
+              if (!needsTranscode && hasCover) {
+                // Already mono + valid rate + within bitrate cap: try lossless stream-copy cover strip first.
+                const copyRes = spawnSyncImpl(
+                  ffmpegPath,
+                  ["-y", "-i", full, "-map", "0:a:0", "-vn", "-map_metadata", "-1", "-c:a", "copy", tmpOut],
+                  { encoding: "utf8" }
+                );
+                if (!copyRes.error && copyRes.status === 0 && existsSync(tmpOut)) {
+                  const strippedInfo = inspectMp3Header(readFileSync(tmpOut));
+                  if (strippedInfo.valid && !strippedInfo.hasEmbeddedCover) {
+                    ok = true;
+                  }
+                } else {
+                  lastErr = copyRes.error?.message || (copyRes.stderr || "").trim().slice(-200) || `exit_${copyRes.status}`;
+                }
+              }
+              if (!ok) {
+                // Transcode branch (or fallback when stream-copy failed / left embedded cover behind)
+                const r = spawnSyncImpl(
+                  ffmpegPath,
+                  ["-y", "-i", full, "-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "44100", "-b:a", `${targetBitrateKbps}k`, tmpOut],
+                  { encoding: "utf8" }
+                );
+                if (!r.error && r.status === 0 && existsSync(tmpOut)) {
+                  ok = true;
+                } else {
+                  lastErr = r.error?.message || (r.stderr || "").trim().slice(-200) || `exit_${r.status}`;
+                }
+              }
+              if (ok) {
                 copyFileSync(tmpOut, full);
                 transcoded.push(rel);
               } else {
-                failed.push({
-                  file: rel,
-                  type: "mp3",
-                  error: r.error?.message || (r.stderr || "").trim().slice(-200) || `exit_${r.status}`,
-                });
+                failed.push({ file: rel, type: "mp3", error: lastErr || "ffmpeg_failed" });
               }
             } finally {
               if (existsSync(tmpOut)) try { unlinkSync(tmpOut); } catch {}
@@ -291,18 +324,30 @@ export function auditAndRepairAudioDirectory(assetDir, { dryRun = true, ffmpegPa
 
 /**
  * Audit soundscapes (`scripts/soundscapes*.txt`), particle files (`particles/*.pcf`),
- * and StudioMDL binary versions (`models/*.mdl` >= v49).
+ * and StudioMDL binary integrity (`models/*.mdl` >= v49, corrupted headers, missing companions).
  */
 export function auditSoundscapesParticlesAndModels(assetDir) {
   const root = resolve(assetDir);
   const soundscapeIssues = [];
   const particleIssues = [];
-  const mdlV49List = [];
-  let mdlScanned = 0, pcfScanned = 0, soundscapeScanned = 0;
+  let pcfScanned = 0, soundscapeScanned = 0;
 
   if (!existsSync(root)) {
-    return { schema: PORTING_EXTENSIONS_SCHEMA, mdlScanned: 0, mdlV49List: [], pcfScanned: 0, particleIssues: [], soundscapeScanned: 0, soundscapeIssues: [] };
+    return {
+      schema: PORTING_EXTENSIONS_SCHEMA,
+      mdlScanned: 0,
+      mdlV49Count: 0,
+      mdlV49List: [],
+      corruptedModels: [],
+      missingModelCompanions: [],
+      pcfScanned: 0,
+      particleIssues: [],
+      soundscapeScanned: 0,
+      soundscapeIssues: [],
+    };
   }
+
+  const mdlAudit = auditEmbeddedModelsIntegrity(root);
 
   const walk = (dir) => {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
@@ -314,14 +359,7 @@ export function auditSoundscapesParticlesAndModels(assetDir) {
       const lower = ent.name.toLowerCase();
       const rel = relative(root, full).replaceAll("\\", "/");
 
-      if (lower.endsWith(".mdl")) {
-        mdlScanned++;
-        const buf = readFileSync(full);
-        if (buf.length >= 8 && buf.toString("ascii", 0, 4) === "IDST") {
-          const ver = buf.readInt32LE(4);
-          if (ver >= 49) mdlV49List.push({ file: rel, version: ver });
-        }
-      } else if (lower.endsWith(".pcf")) {
+      if (lower.endsWith(".pcf")) {
         pcfScanned++;
         const head = readFileSync(full).subarray(0, 128).toString("ascii");
         const m = /encoding\s+binary\s+(\d+)\s+format\s+pcf\s+(\d+)/i.exec(head);
@@ -342,9 +380,11 @@ export function auditSoundscapesParticlesAndModels(assetDir) {
   walk(root);
   return {
     schema: PORTING_EXTENSIONS_SCHEMA,
-    mdlScanned,
-    mdlV49Count: mdlV49List.length,
-    mdlV49List,
+    mdlScanned: mdlAudit.mdlScanned,
+    mdlV49Count: mdlAudit.mdlV49List.length,
+    mdlV49List: mdlAudit.mdlV49List,
+    corruptedModels: mdlAudit.corruptedModels,
+    missingModelCompanions: mdlAudit.missingModelCompanions,
     pcfScanned,
     particleIssues,
     soundscapeScanned,
@@ -626,6 +666,83 @@ export function classifySemanticSkybox(skyname) {
  *   2. For explicitly blank/solid skyboxes (`black`, `nukeblank`) or environments
  *      without local Steam VPKs, synthesizes clean 6-face VMTs + VTF v7.2.
  */
+function normalizeSkyVtfRel(rawVal) {
+  const clean = String(rawVal || "")
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\/+/, "")
+    .replace(/^materials\//i, "")
+    .replace(/\.vtf$/i, "")
+    .toLowerCase();
+  return clean ? `materials/${clean}.vtf` : null;
+}
+
+export function repairSkyVmtMissingBaseTextures(absDir, skyname, extraVpkDirs = [], dryRun = false) {
+  const faceEntries = [];
+  const missingVtfSet = new Set();
+
+  for (const face of SKYBOX_FACES) {
+    const vmtFull = join(absDir, "materials", "skybox", `${skyname}${face}.vmt`);
+    if (!existsSync(vmtFull)) continue;
+    let raw = "";
+    try {
+      raw = readFileSync(vmtFull, "utf8");
+    } catch {
+      continue;
+    }
+    const stripped = raw.replace(/\/\/[^\r\n]*/g, "");
+    const baseM = stripped.match(/"?\$basetexture"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/i);
+    const hdrM = stripped.match(/"?\$(?:hdrbasetexture|hdrcompressedtexture)"?\s+(?:"([^"\r\n]+)"|([^\s"}]+))/i);
+    const baseVal = baseM ? (baseM[1] ?? baseM[2] ?? "").trim() : "";
+    const hdrVal = hdrM ? (hdrM[1] ?? hdrM[2] ?? "").trim() : "";
+    const baseRel = normalizeSkyVtfRel(baseVal);
+    const hdrRel = normalizeSkyVtfRel(hdrVal);
+    if (baseRel && !existsSync(join(absDir, baseRel))) {
+      missingVtfSet.add(baseRel);
+    }
+    if (hdrRel && !existsSync(join(absDir, hdrRel))) {
+      missingVtfSet.add(hdrRel);
+    }
+    faceEntries.push({ vmtFull, raw, baseVal, baseRel, hdrVal, hdrRel });
+  }
+
+  let recoveredReferencedVtfs = 0;
+  if (missingVtfSet.size > 0) {
+    const rec = recoverMissingAssetsFromLocalVpks({
+      missingPaths: [...missingVtfSet],
+      extraVpkDirs,
+      outAssetDir: absDir,
+      dryRun,
+    });
+    recoveredReferencedVtfs = rec.recoveredCount || 0;
+  }
+
+  let redirectedBaseToHdr = 0;
+  for (const entry of faceEntries) {
+    if (!entry.baseRel || !entry.hdrVal || !entry.hdrRel) continue;
+    if (existsSync(join(absDir, entry.baseRel))) continue;
+    if (!existsSync(join(absDir, entry.hdrRel))) continue;
+    // Orphan LDR $basetexture in HDR-only CS:GO skybox (e.g. vertigoblue_hdr):
+    // redirect $basetexture to the existing HDR texture so GMod never falls back to purple/black.
+    const next = entry.raw.replace(
+      /^([ \t]*"?\$basetexture"?\s+)(?:"[^"\r\n]+"|[^\s"}]+)/gim,
+      `$1"${entry.hdrVal}"`
+    );
+    if (next !== entry.raw) {
+      if (!dryRun) writeFileSync(entry.vmtFull, next, "utf8");
+      redirectedBaseToHdr++;
+    }
+  }
+
+  return { recoveredReferencedVtfs, redirectedBaseToHdr };
+}
+
+/**
+ * Ensure skybox VMT/VTF assets exist for the VMF's skyname.
+ *   1. Exact original skybox from local Steam VPKs (excluding CS:GO nukeblank).
+ *   2. Semantic HD fallback skybox from local Steam VPKs.
+ *   3. Synthesized clean 6-face VMTs + VTF v7.2 when VPKs are unavailable.
+ */
 export function ensureSkyboxAssets({
   vmfText,
   assetDir,
@@ -658,7 +775,15 @@ export function ensureSkyboxAssets({
     }
   }
   if (missingVmtPaths.length === 0) {
-    return { schema: PORTING_EXTENSIONS_SCHEMA, skyname, status: "ALREADY_PRESENT", recoveredCount: 0, synthesizedFaces: 0 };
+    const repair = repairSkyVmtMissingBaseTextures(absDir, skyname, extraVpkDirs, dryRun);
+    return {
+      schema: PORTING_EXTENSIONS_SCHEMA,
+      skyname,
+      status: "ALREADY_PRESENT",
+      recoveredCount: repair.recoveredReferencedVtfs,
+      redirectedBaseToHdr: repair.redirectedBaseToHdr,
+      synthesizedFaces: 0,
+    };
   }
 
   // First try recovering exact original skybox from local Steam VPKs (skip CS:GO nukeblank blank dome)
@@ -680,11 +805,13 @@ export function ensureSkyboxAssets({
       });
 
   if (stillMissingFaces.length === 0) {
+    const repair = repairSkyVmtMissingBaseTextures(absDir, skyname, extraVpkDirs, dryRun);
     return {
       schema: PORTING_EXTENSIONS_SCHEMA,
       skyname,
       status: "RECOVERED_FROM_VPK",
-      recoveredCount: vpkRes.recoveredCount,
+      recoveredCount: vpkRes.recoveredCount + repair.recoveredReferencedVtfs,
+      redirectedBaseToHdr: repair.redirectedBaseToHdr,
       synthesizedFaces: 0,
     };
   }
