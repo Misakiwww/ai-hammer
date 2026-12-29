@@ -220,7 +220,8 @@ export function rotateSourceEuler(vec, anglesStr) {
 export function normalizeCsgoGrenadeClipBrushes(vmfText) {
   let pureClipSolids = 0;
   let mixedNodrawSolids = 0;
-  const out = String(vmfText || "").replace(
+  let blockbulletsNodraw = 0;
+  let out = String(vmfText || "").replace(
     /(\tsolid\r?\n\t\{[\s\S]*?\r?\n\t\})/g,
     (solidBlock) => {
       if (!/tools\/toolsgrenadeclip/i.test(solidBlock)) return solidBlock;
@@ -245,7 +246,15 @@ export function normalizeCsgoGrenadeClipBrushes(vmfText) {
       return solidBlock.replace(/tools\/toolsgrenadeclip/gi, "TOOLS/TOOLSNODRAW");
     }
   );
-  return { vmfText: out, pureClipSolids, mixedNodrawSolids };
+  // CS:GO-only TOOLS/TOOLSBLOCKBULLETS_CS does not exist in GMod; leaving it untouched causes
+  // vbsp.exe to compile giant missing-texture magenta walls/ceilings across the sky.
+  if (/tools\/toolsblockbullets_cs/i.test(out)) {
+    out = out.replace(/tools\/toolsblockbullets_cs/gi, () => {
+      blockbulletsNodraw++;
+      return "TOOLS/TOOLSNODRAW";
+    });
+  }
+  return { vmfText: out, pureClipSolids, mixedNodrawSolids, blockbulletsNodraw };
 }
 
 /**
@@ -1125,10 +1134,14 @@ export function migrateVmfCompatibility(vmfInput, {
 
   let outText = dryRun ? text : applySpanEdits(text, edits);
   let grenadeClipNormalized = null;
-  if (!dryRun && /tools\/toolsgrenadeclip/i.test(outText)) {
+  if (!dryRun && /tools\/tools(?:grenadeclip|blockbullets_cs)/i.test(outText)) {
     const gc = normalizeCsgoGrenadeClipBrushes(outText);
     outText = gc.vmfText;
-    grenadeClipNormalized = { pureClipSolids: gc.pureClipSolids, mixedNodrawSolids: gc.mixedNodrawSolids };
+    grenadeClipNormalized = {
+      pureClipSolids: gc.pureClipSolids,
+      mixedNodrawSolids: gc.mixedNodrawSolids,
+      blockbulletsNodraw: gc.blockbulletsNodraw,
+    };
   }
   let skyboxClipFixed = 0;
   let mixedPlayerClipFixed = 0;
@@ -1189,6 +1202,35 @@ export function migrateVmfCompatibility(vmfInput, {
       outText = parts.join("");
     }
   }
+  // CS:GO invisible func_button / func_rot_button brushes may decompile as TOOLSBLOCKLIGHT / TOOLSCLIP /
+  // TOOLSNPCCLIP / TOOLSBLOCK_LOS, which lack CONTENTS_SOLID in GMod VBSP and make +use traces pass right through.
+  let nonSolidButtonFixed = 0;
+  if (!dryRun && /tools[\\/]tools(?:blocklight|playerclip|npcclip|clip|block_los)/i.test(outText)) {
+    const parsedButtons = parseVmf(Buffer.from(outText, "utf8"));
+    const buttonEdits = [];
+    const nonSolidMatRe = /("material"\s+")TOOLS[\\/]TOOLS(?:BLOCKLIGHT|PLAYERCLIP|NPCCLIP|CLIP|BLOCK_LOS)(")/gi;
+    for (const ent of parsedButtons.entities) {
+      if (!ent.span) continue;
+      const clsPair = (ent.children ?? []).find((c) => c.kind === "pair" && c.key.toLowerCase() === "classname");
+      const cls = (clsPair?.value || "").trim().toLowerCase();
+      if (cls !== "func_button" && cls !== "func_rot_button") continue;
+      const blockText = outText.slice(ent.span[0], ent.span[1]);
+      if (!nonSolidMatRe.test(blockText)) continue;
+      nonSolidMatRe.lastIndex = 0;
+      const replaced = blockText.replace(nonSolidMatRe, '$1TOOLS/TOOLSNODRAW$2');
+      if (replaced !== blockText) {
+        buttonEdits.push({ start: ent.span[0], end: ent.span[1], replacement: replaced });
+        nonSolidButtonFixed++;
+      }
+    }
+    if (buttonEdits.length > 0) {
+      outText = applySpanEdits(outText, buttonEdits);
+      downgradeLedger.push({
+        kind: "func_button_nonsolid_tool_mat_fixed",
+        count: nonSolidButtonFixed,
+      });
+    }
+  }
   let skyboxUpgraded = false;
   if (!dryRun && /"skyname"\s+"nukeblank"/i.test(outText)) {
     outText = outText.replace(/"skyname"\s+"nukeblank"/i, '"skyname" "sky_day01_01"');
@@ -1231,8 +1273,8 @@ export function migrateVmfCompatibility(vmfInput, {
     schema: COMPAT_MIGRATOR_SCHEMA,
     targetBranch,
     dryRun,
-    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || mixedPlayerClipFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(hdrTonemapInjected) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
-    stats: { ...stats, skyboxClipFixed, mixedPlayerClipFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
+    changed: edits.length > 0 || Boolean(grenadeClipNormalized) || skyboxClipFixed > 0 || mixedPlayerClipFixed > 0 || nonSolidButtonFixed > 0 || skyboxUpgraded || Boolean(subTickIoNormalized) || Boolean(hdrTonemapInjected) || Boolean(lightingCalibration && (lightingCalibration.lightAdjusted || lightingCalibration.tonemapAdjusted)),
+    stats: { ...stats, skyboxClipFixed, mixedPlayerClipFixed, nonSolidButtonFixed, skyboxUpgraded: skyboxUpgraded ? 1 : 0 },
     luaBridgeHints,
     downgradeLedger,
     ...(grenadeClipNormalized ? { grenadeClipNormalized } : {}),

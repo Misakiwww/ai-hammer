@@ -2,9 +2,12 @@
  * Unified CS:GO -> GMod compile, lighting-integrity gate, entity telemetry,
  * dead-file pakfile pruning, and LZMA bspzip -repack -compress pipeline.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import { packListIntoBsp } from "./core/compiler.mjs";
+import { extractBspPakfile } from "./source-bsp-decompile.mjs";
 
 export const CSGO_DEAD_PAK_EXTENSIONS = Object.freeze(new Set([
   ".vhv",
@@ -13,6 +16,7 @@ export const CSGO_DEAD_PAK_EXTENSIONS = Object.freeze(new Set([
   ".kv",
   ".nav",
   ".ain",
+  ".mint",
 ]));
 
 export const CSGO_DEAD_PAK_PREFIXES = Object.freeze([
@@ -291,9 +295,24 @@ export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPa
   const r1 = spawnSync(bspzipExe, ["-addlist", rawBspPath, packListPath, outputBspPath], {
     encoding: "utf8",
     windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
   });
+  let usedPureJsFallback = false;
   if (r1.status !== 0) {
-    throw new Error(`bspzip -addlist failed (exit=${r1.status}): ${r1.stderr || r1.stdout}`);
+    // 32-bit bspzip.exe can crash (exit=1) on large maps with >1300 pakfile entries.
+    // Fall back to lump-offset-safe pure-JS STORED ZIP packer preserving existing pakfile entries.
+    let existingEntries = [];
+    try {
+      const rawBuf = fs.readFileSync(rawBspPath);
+      const ex = extractBspPakfile(rawBuf);
+      if (ex && Array.isArray(ex.entries)) {
+        existingEntries = ex.entries.map((e) => ({ name: e.path, data: e.data }));
+      }
+    } catch {
+      existingEntries = [];
+    }
+    packListIntoBsp({ bspPath: rawBspPath, packListPath, outBspPath: outputBspPath, existingEntries });
+    usedPureJsFallback = true;
   }
   const packedBytes = fs.statSync(outputBspPath).size;
   let finalBytes = packedBytes;
@@ -306,6 +325,7 @@ export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPa
       const r2 = spawnSync(exe, ["-repack", "-compress", outputBspPath], {
         encoding: "utf8",
         windowsHide: true,
+        maxBuffer: 64 * 1024 * 1024,
       });
       if (r2.status === 0) {
         ok = true;
@@ -324,5 +344,39 @@ export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPa
     finalMB: Number((finalBytes / 1048576).toFixed(2)),
     savedMB: Number(((packedBytes - finalBytes) / 1048576).toFixed(2)),
     compressed,
+    usedPureJsFallback,
   };
+}
+
+/**
+ * Validate a `demote_sidecar_<map>.json` against the current VMF text.
+ * - Exact SHA-256 match -> `verified`
+ * - After minor VMF edits (same `map` name) -> verifies each solid ID actually exists inside
+ *   `solid { "id" "<id>" ... }` blocks in the current VMF; Fail-Closed if zero IDs match.
+ */
+export function validateDemoteSidecarForVmf(sidecar, vmfText, mapName) {
+  if (!sidecar || !Array.isArray(sidecar.demotedSolidIds) || sidecar.demotedSolidIds.length === 0) {
+    return { active: false, status: "stale_hash_ignored", solidIds: [], missingSolidIds: [] };
+  }
+  const text = String(vmfText || "");
+  const curHash = createHash("sha256").update(text, "utf8").digest("hex");
+  const allIds = sidecar.demotedSolidIds.map(String);
+  if (sidecar.vmfSha256 && sidecar.vmfSha256 === curHash) {
+    return { active: true, status: "verified", solidIds: allIds, missingSolidIds: [] };
+  }
+  if (sidecar.map && mapName && sidecar.map === mapName) {
+    const presentIds = new Set();
+    const solidRe = /\bsolid\s*\{\s*"id"\s*"(\d+)"/g;
+    let m;
+    while ((m = solidRe.exec(text)) !== null) {
+      presentIds.add(m[1]);
+    }
+    const matched = allIds.filter((id) => presentIds.has(id));
+    const missing = allIds.filter((id) => !presentIds.has(id));
+    if (matched.length > 0) {
+      return { active: true, status: "reused_after_vmf_edit", solidIds: matched, missingSolidIds: missing };
+    }
+    return { active: false, status: "stale_ids_ignored", solidIds: [], missingSolidIds: missing };
+  }
+  return { active: false, status: "stale_hash_ignored", solidIds: [], missingSolidIds: allIds };
 }

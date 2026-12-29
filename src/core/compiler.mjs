@@ -592,7 +592,7 @@ function crc32(buf){
  return (c^0xffffffff)>>>0;
 }
 
-function buildStoredZip(entries){
+export function buildStoredZip(entries){
  const localParts=[];
  const centralParts=[];
  let offset=0;
@@ -642,6 +642,50 @@ function buildStoredZip(entries){
  * the BSP (never shifting any other lump or Game Lump 35 internal offsets!), updates
  * only Lump 40's header entry, and validates all 64 lump bounds before writing.
  */
+/**
+ * Pure-JS, lump-offset-safe BSP LUMP_PAKFILE (Lump 40) packer from a bspzip -addlist file.
+ * Preserves existing pakfile entries (e.g. VBSP-generated cubemap patches) and overlays
+ * every (relPath, absPath) pair from packListPath without 32-bit bspzip.exe entry limits.
+ */
+export function packListIntoBsp({bspPath,packListPath,outBspPath=null,existingEntries=[]}={}){
+ if(!bspPath||!existsSync(bspPath))
+  throw new VmfError("PACK_BSP_MISSING","Target BSP not found: "+String(bspPath));
+ if(!packListPath||!existsSync(packListPath))
+  throw new VmfError("PACK_LIST_MISSING","Pack list not found: "+String(packListPath));
+ const bspBuf=readFileSync(bspPath);
+ if(bspBuf.length<1036||bspBuf.toString("ascii",0,4)!=="VBSP")
+  throw new VmfError("PACK_BSP_MAGIC","Target file is not a valid VBSP binary");
+ const fileMap=new Map();
+ for(const e of existingEntries){
+  if(e&&e.name&&Buffer.isBuffer(e.data))fileMap.set(String(e.name).replaceAll("\\","/").replace(/^\/+/,"").toLowerCase(),e.data);
+ }
+ const lines=readFileSync(packListPath,"utf8").split(/\r?\n/).map(l=>l.trim()).filter(Boolean);
+ for(let i=0;i+1<lines.length;i+=2){
+  const rel=lines[i].replaceAll("\\","/").replace(/^\/+/,"").toLowerCase();
+  const abs=lines[i+1];
+  if(!rel||!existsSync(abs))continue;
+  fileMap.set(rel,readFileSync(abs));
+ }
+ const sortedEntries=[...fileMap.entries()]
+  .sort((a,b)=>a[0].localeCompare(b[0]))
+  .map(([name,data])=>({name,data}));
+ const zipBuf=buildStoredZip(sortedEntries);
+ const pad=(4-(bspBuf.length%4))%4;
+ const newPakOff=bspBuf.length+pad;
+ const outBuf=Buffer.concat([bspBuf,Buffer.alloc(pad,0),zipBuf]);
+ outBuf.writeInt32LE(newPakOff,8+40*16);
+ outBuf.writeInt32LE(zipBuf.length,12+40*16);
+ for(let i=0;i<64;i++){
+  const lo=outBuf.readInt32LE(8+i*16);
+  const ll=outBuf.readInt32LE(12+i*16);
+  if(lo<0||ll<0||lo+ll>outBuf.length)
+   throw new VmfError("PACK_LUMP_BOUNDS",`Lump ${i} out of bounds after pakfile pack`);
+ }
+ const dest=outBspPath?resolve(outBspPath):resolve(bspPath);
+ writeFileSync(dest,outBuf);
+ return {ok:true,bspPath:dest,entryCount:sortedEntries.length,pakfileBytes:zipBuf.length,outputBspBytes:outBuf.length};
+}
+
 export function packAssetDirectoryIntoBsp({bspPath,assetDir,outBspPath=null,dryRun=false}={}){
  if(!bspPath||!existsSync(bspPath))
   throw new VmfError("PACK_BSP_MISSING","Target BSP not found: "+String(bspPath));

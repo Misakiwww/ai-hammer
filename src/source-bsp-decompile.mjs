@@ -82,6 +82,7 @@ export const SOURCE1_INVISIBLE_TOOL_TEXTURES=Object.freeze(new Set([
  "TOOLS/TOOLSAREAPORTAL",
  "TOOLS/TOOLSBLOCKLIGHT",
  "TOOLS/TOOLSBLOCKBULLETS",
+ "TOOLS/TOOLSBLOCKBULLETS_CS",
  "TOOLS/TOOLSBLOCK_LOS",
  "TOOLS/TOOLSOCCLUDER",
  "TOOLS/TOOLSDRONECLIP",
@@ -173,6 +174,93 @@ const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
 const len=a=>Math.hypot(a[0],a[1],a[2]);
 
 /* ---------------------------------------------------------------- reading */
+
+/**
+ * Detect and normalize a uniform positive lump-offset drift caused by third-party
+ * BSP entity-lump editors that insert N padding bytes after LUMP_ENTITIES without
+ * bumping fileofs of subsequent lumps (1..63). Strictly fail-closed: only repairs
+ * when original tree/pakfile validation fails AND shifting all post-LUMP_0 lumps
+ * by `buffer.length - maxLumpEnd` yields 0 out-of-range node/model indices and a
+ * valid PK\x03\x04 pakfile signature (when LUMP_PAKFILE is present).
+ */
+export function repairShiftedBspLumpOffsets(buffer){
+ if(!Buffer.isBuffer(buffer)||buffer.length<1036||buffer.toString("ascii",0,4)!=="VBSP")
+  return {repaired:false,delta:0,shiftedCount:0,buffer};
+ const version=buffer.readInt32LE(4);
+ if(!SOURCE1_BSP_VERSIONS.includes(version))
+  return {repaired:false,delta:0,shiftedCount:0,buffer};
+ const lumps=[];
+ let maxEnd=0;
+ for(let i=0;i<64;i++){
+  const start=buffer.readInt32LE(8+i*16),length=buffer.readInt32LE(12+i*16);
+  if(start<0||length<0||start>buffer.length||length>buffer.length-start)
+   return {repaired:false,delta:0,shiftedCount:0,buffer};
+  lumps.push({start,length});
+  if(length>0&&start+length>maxEnd)maxEnd=start+length;
+ }
+ const delta=buffer.length-maxEnd;
+ if(delta<=0||delta>64)return {repaired:false,delta:0,shiftedCount:0,buffer};
+ const leafStride=bspLeafStride(version);
+ const countTreeErrors=(offsetFor)=>{
+  const nl=lumps[5],ll=lumps[10],ml=lumps[14];
+  const nNodes=Math.floor(nl.length/NODE_BYTES);
+  const nLeaves=Math.floor(ll.length/leafStride);
+  const nModels=Math.floor(ml.length/MODEL_BYTES);
+  if(nNodes===0||nModels===0)return 0;
+  let bad=0;
+  const nStart=offsetFor(5);
+  for(let i=0;i<nNodes;i++){
+   const o=nStart+i*NODE_BYTES;
+   for(const c of [buffer.readInt32LE(o+4),buffer.readInt32LE(o+8)])
+    if(c>=nNodes||(c<0&&(-1-c)>=nLeaves))bad++;
+  }
+  const mStart=offsetFor(14);
+  for(let i=0;i<nModels;i++){
+   const h=buffer.readInt32LE(mStart+i*MODEL_BYTES+36);
+   if(h>=nNodes||(h<0&&(-1-h)>=nLeaves))bad++;
+  }
+  return bad;
+ };
+ const pak=lumps[40];
+ const hasValidPakAt=pos=>pak.length<22||(pos+4<=buffer.length&&buffer.readUInt32LE(pos)===0x04034b50);
+ const badBefore=countTreeErrors(i=>lumps[i].start);
+ const pakOkBefore=hasValidPakAt(pak.start);
+ if(badBefore===0&&pakOkBefore)return {repaired:false,delta:0,shiftedCount:0,buffer};
+ const splitOffset=lumps[0].length>0?lumps[0].start+lumps[0].length:1036;
+ const shiftedStart=i=>(i>0&&lumps[i].length>0&&lumps[i].start>=splitOffset)?lumps[i].start+delta:lumps[i].start;
+ for(let i=0;i<64;i++){
+  const s=shiftedStart(i);
+  if(s+lumps[i].length>buffer.length)return {repaired:false,delta:0,shiftedCount:0,buffer};
+ }
+ if(!hasValidPakAt(shiftedStart(40)))return {repaired:false,delta:0,shiftedCount:0,buffer};
+ if(countTreeErrors(shiftedStart)!==0)return {repaired:false,delta:0,shiftedCount:0,buffer};
+ const patched=Buffer.from(buffer);
+ let shiftedCount=0;
+ for(let i=1;i<64;i++){
+  if(lumps[i].length>0&&lumps[i].start>=splitOffset){
+   patched.writeInt32LE(lumps[i].start+delta,8+i*16);
+   shiftedCount++;
+  }
+ }
+ // LUMP_GAME_LUMP (lump 35) stores absolute file offsets inside each dgamelump_t entry;
+ // shift those internal offsets by the same delta so sprp/dprp static props stay intact.
+ const gl=lumps[35];
+ if(gl&&gl.length>=4){
+  const glStart=shiftedStart(35);
+  const glCount=patched.readInt32LE(glStart);
+  if(glCount>0&&glCount<64&&glStart+4+glCount*16<=patched.length){
+   for(let j=0;j<glCount;j++){
+    const entryPos=glStart+4+j*16;
+    const subOfs=patched.readInt32LE(entryPos+8);
+    const subLen=patched.readInt32LE(entryPos+12);
+    if(subLen>0&&subOfs>=splitOffset&&subOfs+delta+subLen<=patched.length){
+     patched.writeInt32LE(subOfs+delta,entryPos+8);
+    }
+   }
+  }
+ }
+ return {repaired:true,delta,shiftedCount,buffer:patched};
+}
 
 function readLumps(buffer){
  if(buffer.length<1036)throw new VmfError("BSP_DECOMPILE_BSP_SIZE","Input is not a bounded Source BSP");
@@ -684,7 +772,8 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  if(bytes.length>MAX_BSP_BYTES)
   throw new VmfError("BSP_DECOMPILE_BSP_SIZE","BSP exceeds the decompile byte budget");
  const rawBuffer=Buffer.from(bytes.buffer,bytes.byteOffset,bytes.byteLength);
- const bspUnpack=decompressBspBuffer(rawBuffer);
+ const offsetRepair=repairShiftedBspLumpOffsets(rawBuffer);
+ const bspUnpack=decompressBspBuffer(offsetRepair.buffer);
  if(!bspUnpack.ok||!bspUnpack.buffer)
   throw new VmfError("BSP_DECOMPILE_LZMA",bspUnpack.error||"Failed to decompress LZMA BSP lumps");
  const buffer=bspUnpack.buffer;
@@ -726,6 +815,10 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
   throw new VmfError("BSP_DECOMPILE_BRUSH_BUDGET","BSP carries more brushes than this decoder accepts");
 
  const warnings=[];
+ if(offsetRepair.repaired){
+  warnings.push({code:"BSP_DECOMPILE_LUMP_OFFSET_SHIFT_REPAIRED",
+   detail:`Repaired uniform +${offsetRepair.delta} byte lump-offset drift across ${offsetRepair.shiftedCount} post-entity lumps`});
+ }
  if(displacementSummary.declaredFaces>0&&!includeDisplacements){
   const measured=displacementSummary.restoredFaces>0;
   warnings.push({code:"BSP_DECOMPILE_DISPLACEMENT",
@@ -1222,7 +1315,7 @@ function sha256(bytes){
  * brush face IDs using exact plane normal + coplanar distance + world-space UV AABB overlap.
  * Without `"sides"`, Source 1 `vbsp.exe` silently drops every `info_overlay` during compile.
  */
-export function bindInfoOverlaySidesInVmf(vmfText, { maxPlaneDist = 4.0, aabbPad = 4.0 } = {}) {
+export function bindInfoOverlaySidesInVmf(vmfText, { maxPlaneDist = 4.0, maxFallbackPlaneDist = 32.0, aabbPad = 4.0 } = {}) {
  if (typeof vmfText !== "string" || !vmfText.includes("info_overlay")) {
   return { vmfText, totalOverlays: 0, boundOverlays: 0, alreadyBound: 0, totalSideBindings: 0 };
  }
@@ -1320,6 +1413,26 @@ export function bindInfoOverlaySidesInVmf(vmfText, { maxPlaneDist = 4.0, aabbPad
    if (s.maxX < oMinX || s.minX > oMaxX || s.maxY < oMinY || s.minY > oMaxY || s.maxZ < oMinZ || s.minZ > oMaxZ) continue;
    matched.push(s.id);
    if (matched.length >= 64) break;
+  }
+  if (matched.length === 0 && maxFallbackPlaneDist > maxPlaneDist) {
+   // Pass 2: Some CS:GO BSPs store BasisOrigin offset 8-24u along BasisNormal from the bound face
+   // (e.g., floating rails/signs in front of func_detail boards). Pick the single closest same-facing
+   // brush face whose tangent footprint overlaps the overlay UV box.
+   const pMinX = oMinX - Math.abs(bn[0]) * maxFallbackPlaneDist;
+   const pMaxX = oMaxX + Math.abs(bn[0]) * maxFallbackPlaneDist;
+   const pMinY = oMinY - Math.abs(bn[1]) * maxFallbackPlaneDist;
+   const pMaxY = oMaxY + Math.abs(bn[1]) * maxFallbackPlaneDist;
+   const pMinZ = oMinZ - Math.abs(bn[2]) * maxFallbackPlaneDist;
+   const pMaxZ = oMaxZ + Math.abs(bn[2]) * maxFallbackPlaneDist;
+   let best = null;
+   for (const s of sides) {
+    if (s.nx * bn[0] + s.ny * bn[1] + s.nz * bn[2] < 0.95) continue;
+    const dist = Math.abs(s.nx * ori[0] + s.ny * ori[1] + s.nz * ori[2] - s.d);
+    if (dist > maxFallbackPlaneDist) continue;
+    if (s.maxX < pMinX || s.minX > pMaxX || s.maxY < pMinY || s.minY > pMaxY || s.maxZ < pMinZ || s.minZ > pMaxZ) continue;
+    if (!best || dist < best.dist) best = { id: s.id, dist };
+   }
+   if (best) matched.push(best.id);
   }
   if (matched.length > 0) {
    boundOverlays++;

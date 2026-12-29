@@ -15,6 +15,7 @@ import {
   collectCleanPackEntries,
   packAndCompressBsp,
   prepareGmodCompileDir,
+  validateDemoteSidecarForVmf,
   writePackListFile,
 } from "../src/source-porting-pipeline.mjs";
 import {
@@ -102,14 +103,10 @@ function main() {
     if (fs.existsSync(sidecarPath)) {
       try {
         const sc = JSON.parse(fs.readFileSync(sidecarPath, "utf8"));
-        const curHash = sha256Text(fs.readFileSync(srcVmf, "utf8"));
-        if (sc?.vmfSha256 && sc.vmfSha256 === curHash && Array.isArray(sc.demotedSolidIds)) {
-          sidecarActive = true;
-          remainingDemotedIds = sc.demotedSolidIds.map(String);
-          leakSelfHeal.sidecarStatus = "verified";
-        } else {
-          leakSelfHeal.sidecarStatus = "stale_hash_ignored";
-        }
+        const validated = validateDemoteSidecarForVmf(sc, fs.readFileSync(srcVmf, "utf8"), args.mapName);
+        sidecarActive = validated.active;
+        remainingDemotedIds = validated.solidIds;
+        leakSelfHeal.sidecarStatus = validated.status;
       } catch {
         leakSelfHeal.sidecarStatus = "parse_error_ignored";
       }
