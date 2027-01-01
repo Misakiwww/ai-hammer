@@ -1896,17 +1896,22 @@ export function extractAndPortCsgoModel(mdlRelPath, {
 
   writeOut(normMdl, mdlBuf);
   const stem = normMdl.slice(0, -4);
-  let dx90Buf = null;
-  for (const ext of [".vvd", ".dx90.vtx", ".dx80.vtx", ".sw.vtx", ".phy"]) {
+  let hasDx90 = false;
+  for (const ext of [".vvd", ".dx90.vtx", ".phy"]) {
     const h = resolveCsgoAsset(stem + ext);
     if (h?.found && h.content) {
-      if (ext === ".dx90.vtx") dx90Buf = Buffer.from(h.content);
+      if (ext === ".dx90.vtx") hasDx90 = true;
       writeOut(stem + ext, Buffer.from(h.content));
     }
   }
-  // Ensure .dx80.vtx exists (some Source 1 loaders look for it alongside .dx90.vtx)
-  if (dx90Buf && !written.includes(stem + ".dx80.vtx")) {
-    writeOut(stem + ".dx80.vtx", dx90Buf);
+  if (!hasDx90) {
+    for (const fallbackExt of [".vtx", ".dx80.vtx"]) {
+      const h = resolveCsgoAsset(stem + fallbackExt);
+      if (h?.found && h.content) {
+        writeOut(stem + fallbackExt, Buffer.from(h.content));
+        break;
+      }
+    }
   }
 
   // Extract & downgrade all VMT + VTF textures referenced by this MDL (including Patch/include chains)
@@ -2064,15 +2069,6 @@ export function recoverAndPortCsgoModels({
           buf.writeInt32LE(48, 4);
           if (!dryRun) writeFileSync(localMdl, buf);
           downgradedExistingModels.push({ path: mdlRel, fromVersion: ver, toVersion: 48 });
-        }
-        // Ensure .dx80.vtx exists and any missing model materials are recovered
-        const stem = mdlRel.slice(0, -4);
-        if (assetDir && !dryRun) {
-          const dx90 = join(resolve(assetDir), stem + ".dx90.vtx");
-          const dx80 = join(resolve(assetDir), stem + ".dx80.vtx");
-          if (existsSync(dx90) && !existsSync(dx80)) {
-            copyFileSync(dx90, dx80);
-          }
         }
         const matRes = recoverMdlMaterials(buf, {
           resolveCsgoAsset: (rel) => csgoResolver.resolve(rel),

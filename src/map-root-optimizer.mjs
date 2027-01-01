@@ -450,7 +450,7 @@ export function applyFiveTierStaticPropPolicy(
     const info = mdlBboxMap instanceof Map ? mdlBboxMap.get(mdl) : mdlBboxMap?.[mdl];
     let tierKey = "unknown";
     let cfg = null;
-    if (info && Number.isFinite(info.diag)) {
+    if (info && Number.isFinite(info.diag) && info.diag > 1) {
       if (info.diag < tiers.T1.maxDiag) { tierKey = "T1"; cfg = tiers.T1; }
       else if (info.diag < tiers.T2.maxDiag) { tierKey = "T2"; cfg = tiers.T2; }
       else if (info.diag < tiers.T3.maxDiag) { tierKey = "T3"; cfg = tiers.T3; }
@@ -921,7 +921,25 @@ export function injectOptimizationBrushes(vmfBytes, specs = [], { dryRun = false
  *    (`models/<subdir>/<name>.mdl` 160-byte `IDST` binary header) so `applyFiveTierStaticPropPolicy`
  *    runs deterministically during one-shot map porting without needing a GMA container.
  */
-export function buildMdlBboxMapFromDirs(contentDirs = []) {
+function parseMdlHeader160ToBboxEntry(buf) {
+  if (!buf || buf.length < 160 || buf.toString("ascii", 0, 4) !== "IDST") return null;
+  const hmin = [buf.readFloatLE(104), buf.readFloatLE(108), buf.readFloatLE(112)];
+  const hmax = [buf.readFloatLE(116), buf.readFloatLE(120), buf.readFloatLE(124)];
+  const vmin = [buf.readFloatLE(128), buf.readFloatLE(132), buf.readFloatLE(136)];
+  const vmax = [buf.readFloatLE(140), buf.readFloatLE(144), buf.readFloatLE(148)];
+  const hDiagRaw = Math.hypot(hmax[0] - hmin[0], hmax[1] - hmin[1], hmax[2] - hmin[2]);
+  const vDiagRaw = Math.hypot(vmax[0] - vmin[0], vmax[1] - vmin[1], vmax[2] - vmin[2]);
+  const safeH = Number.isFinite(hDiagRaw) ? hDiagRaw : 0;
+  const safeV = Number.isFinite(vDiagRaw) ? vDiagRaw : 0;
+  const rawDiag = Math.max(safeH, safeV);
+  const isStaticProp = (buf.readUInt32LE(152) & 0x10) !== 0;
+  return {
+    diag: rawDiag > 1 ? +rawDiag.toFixed(1) : null,
+    isStaticProp,
+  };
+}
+
+export function buildMdlBboxMapFromDirs(contentDirs = [], { referencedModels = null, resolveAssetHeader = null } = {}) {
   const map = new Map();
   for (const root of contentDirs) {
     const modelsRoot = path.join(root, "models");
@@ -934,17 +952,8 @@ export function buildMdlBboxMapFromDirs(contentDirs = []) {
           const rel = path.relative(root, full).replaceAll("\\", "/").toLowerCase();
           if (map.has(rel)) continue;
           try {
-            const buf = readFileSync(full);
-            if (buf.length < 160 || buf.toString("ascii", 0, 4) !== "IDST") continue;
-            const hmin = [buf.readFloatLE(104), buf.readFloatLE(108), buf.readFloatLE(112)];
-            const hmax = [buf.readFloatLE(116), buf.readFloatLE(120), buf.readFloatLE(124)];
-            const vmin = [buf.readFloatLE(128), buf.readFloatLE(132), buf.readFloatLE(136)];
-            const vmax = [buf.readFloatLE(140), buf.readFloatLE(144), buf.readFloatLE(148)];
-            const hDiag = Math.hypot(hmax[0] - hmin[0], hmax[1] - hmin[1], hmax[2] - hmin[2]);
-            const vDiag = Math.hypot(vmax[0] - vmin[0], vmax[1] - vmin[1], vmax[2] - vmin[2]);
-            const diag = Number.isFinite(hDiag) && hDiag > 1 ? hDiag : (Number.isFinite(vDiag) ? vDiag : 0);
-            const isStaticProp = (buf.readUInt32LE(152) & 0x10) !== 0;
-            map.set(rel, { diag: +diag.toFixed(1), isStaticProp });
+            const parsed = parseMdlHeader160ToBboxEntry(readFileSync(full));
+            if (parsed) map.set(rel, parsed);
           } catch {
             // Skip unreadable model file
           }
@@ -952,6 +961,19 @@ export function buildMdlBboxMapFromDirs(contentDirs = []) {
       }
     };
     walk(modelsRoot);
+  }
+  if (referencedModels && typeof resolveAssetHeader === "function") {
+    for (const rawMdl of referencedModels) {
+      const rel = String(rawMdl || "").trim().replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
+      if (!rel.endsWith(".mdl") || map.has(rel)) continue;
+      try {
+        const hdrBuf = resolveAssetHeader(rel, 160);
+        const parsed = parseMdlHeader160ToBboxEntry(hdrBuf);
+        if (parsed) map.set(rel, parsed);
+      } catch {
+        // Skip unresolved model
+      }
+    }
   }
   return map;
 }

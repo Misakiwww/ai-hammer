@@ -17,12 +17,22 @@ export const CSGO_DEAD_PAK_EXTENSIONS = Object.freeze(new Set([
   ".nav",
   ".ain",
   ".mint",
+  ".ppl",
+  ".xbox.vtx",
+  ".ztmp",
+  ".vmf",
+  ".vmx",
+  ".prt",
+  ".lin",
+  ".psd",
+  ".tga",
 ]));
 
 export const CSGO_DEAD_PAK_PREFIXES = Object.freeze([
   "materials/overviews/",
   "resource/overviews/",
   "scripts/vscripts/",
+  "materials/panorama/",
 ]);
 
 const NON_NETWORKED_ENTITY_PREFIXES = [
@@ -46,13 +56,15 @@ const NON_NETWORKED_ENTITY_PREFIXES = [
 export function isCsgoDeadPakAsset(relPath) {
   const norm = String(relPath || "").replaceAll("\\", "/").replace(/^\/+/, "").toLowerCase();
   if (!norm) return true;
+  if (norm === "stale.txt" || /\.bak($|\.)/i.test(norm) || norm.endsWith(".xbox.vtx")) return true;
   const ext = path.extname(norm);
   if (CSGO_DEAD_PAK_EXTENSIONS.has(ext)) return true;
   return CSGO_DEAD_PAK_PREFIXES.some((p) => norm.startsWith(p));
 }
 
 /**
- * Walk `assetsDir`, filter out CS:GO dead pakfile assets, and return packable entries
+ * Walk `assetsDir`, filter out CS:GO dead pakfile assets (plus obsolete `.dx80.vtx`/`.sw.vtx`
+ * when a matching same-directory `.dx90.vtx` exists), and return packable entries
  * plus exact pruned file/byte telemetry.
  */
 export function collectCleanPackEntries(assetsDir) {
@@ -60,6 +72,24 @@ export function collectCleanPackEntries(assetsDir) {
   const pruned = [];
   let keptBytes = 0;
   let prunedBytes = 0;
+
+  function hasMatchingSameDirDx90(absVtxPath) {
+    const stem = absVtxPath.replace(/\.(dx80|sw)\.vtx$/i, "");
+    const dx90Path = `${stem}.dx90.vtx`;
+    if (!fs.existsSync(dx90Path)) return false;
+    try {
+      const dx90 = fs.readFileSync(dx90Path);
+      if (dx90.length < 36 || dx90.readInt32LE(0) !== 7) return false;
+      const mdlPath = `${stem}.mdl`;
+      if (fs.existsSync(mdlPath)) {
+        const mdl = fs.readFileSync(mdlPath);
+        if (mdl.length < 16 || mdl.readInt32LE(8) !== dx90.readInt32LE(16)) return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   function walk(dir) {
     if (!fs.existsSync(dir)) return;
@@ -70,7 +100,8 @@ export function collectCleanPackEntries(assetsDir) {
       } else {
         const rel = path.relative(assetsDir, abs).replaceAll("\\", "/");
         const size = fs.statSync(abs).size;
-        if (isCsgoDeadPakAsset(rel)) {
+        const isObsoleteVtx = /\.(dx80|sw)\.vtx$/i.test(rel) && hasMatchingSameDirDx90(abs);
+        if (isCsgoDeadPakAsset(rel) || isObsoleteVtx) {
           pruned.push({ rel, abs, size });
           prunedBytes += size;
         } else {
@@ -304,9 +335,9 @@ export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPa
     let existingEntries = [];
     try {
       const rawBuf = fs.readFileSync(rawBspPath);
-      const ex = extractBspPakfile(rawBuf);
+      const ex = extractBspPakfile(rawBuf, null, { includeData: true });
       if (ex && Array.isArray(ex.entries)) {
-        existingEntries = ex.entries.map((e) => ({ name: e.path, data: e.data }));
+        existingEntries = ex.entries.filter((e) => Buffer.isBuffer(e.data)).map((e) => ({ name: e.path, data: e.data }));
       }
     } catch {
       existingEntries = [];

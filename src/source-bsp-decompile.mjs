@@ -497,7 +497,7 @@ export function readBspStaticProps(buffer,lumps){
 }
 
 /** Extract LUMP_PAKFILE (Lump 40) ZIP entries with lowercase forward-slash paths. */
-export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null}={}){
+export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null,includeData=false}={}){
  const filterSet=onlyPaths?new Set([...onlyPaths].map((p)=>String(p).replaceAll("\\","/").replace(/^\/+/,"").toLowerCase())):null;
  const buffer=Buffer.isBuffer(bytes)?bytes:Buffer.from(bytes);
  if(buffer.length<1036||buffer.toString("ascii",0,4)!=="VBSP")
@@ -575,7 +575,7 @@ export function extractBspPakfile(bytes,outDir=null,{onlyPaths=null}={}){
    warnings.push({code:"BSP_PAK_METHOD",detail:`${norm}: unsupported ZIP method ${method}`});
    continue;
   }
-  entries.push({path:norm,bytes:content.length});
+  entries.push(includeData?{path:norm,bytes:content.length,data:content}:{path:norm,bytes:content.length});
   if(absOut){
    const target=resolve(absOut,norm);
    const checkRel=relative(absOut,target);

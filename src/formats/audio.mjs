@@ -136,6 +136,113 @@ export function inspectMp3Header(buf) {
   };
 }
 
+/**
+ * Pure binary, 100% bit-exact lossless MP3 leading ID3v2 (APIC/PIC/GEOB/padding) stripper.
+ *
+ * Safety invariants (Blueprint v3 S1 + RS2):
+ *   1. Hard leading "ID3" guard: after optional leading 0x00 bytes, if the buffer does not start
+ *      with an "ID3" tag, immediately returns `{ changed: false, bytesSaved: 0, buffer: buf }`
+ *      (never scans or truncates raw tagless MPEG streams).
+ *   2. Skips consecutive leading ID3v2 tags (honoring ID3v2.4 footer flag 0x10 -> +10 bytes)
+ *      and trailing 0x00 zero-padding bytes.
+ *   3. Dual-frame MPEG Layer III lock: requires `verBits !== 1`, `layerBits === 1` (Layer III),
+ *      `brIdx in [1..14]`, `srBits in [0..2]`, computes exact frame length (`144000` for MPEG-1,
+ *      `72000` for MPEG-2 / MPEG-2.5), and verifies a valid second Layer III sync frame at
+ *      `firstFrameOffset + frameLen` with matching `(verBits, layerBits, srBits)` while allowing
+ *      a different `brIdx` so VBR `Xing` / `Info` / `VBRI` header frames are 100% preserved.
+ */
+export function stripMp3MetadataLossless(buf, { minBytesToStrip = 4096 } = {}) {
+  if (!Buffer.isBuffer(buf) || buf.length < 32) {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: false, buffer: buf };
+  }
+  let pos = 0;
+  while (pos < buf.length && pos < 4096 && buf[pos] === 0x00) pos++;
+  if (pos + 10 > buf.length || buf.toString("ascii", pos, pos + 3) !== "ID3") {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: false, buffer: buf };
+  }
+
+  let tagCount = 0;
+  let anyCover = false;
+  while (pos + 10 <= buf.length && buf.toString("ascii", pos, pos + 3) === "ID3") {
+    const majorVer = buf[pos + 3];
+    const revVer = buf[pos + 4];
+    const flags = buf[pos + 5];
+    if (majorVer < 2 || majorVer > 4 || revVer === 0xff) break;
+    if ((buf[pos + 6] | buf[pos + 7] | buf[pos + 8] | buf[pos + 9]) & 0x80) break;
+    const payloadSize = readSyncsafe32(buf, pos + 6);
+    const footerBytes = (majorVer >= 4 && (flags & 0x10) !== 0) ? 10 : 0;
+    const tagTotal = 10 + payloadSize + footerBytes;
+    if (pos + tagTotal > buf.length) {
+      return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: false, reason: "truncated_id3v2", buffer: buf };
+    }
+    const subTag = inspectId3v2Tag(buf.subarray(pos, pos + 10 + payloadSize));
+    if (subTag.hasEmbeddedCover) anyCover = true;
+    pos += tagTotal;
+    tagCount++;
+    while (pos < buf.length && buf[pos] === 0x00) pos++;
+  }
+
+  if (tagCount === 0 || pos <= 0) {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: false, buffer: buf };
+  }
+  if (!anyCover && pos < minBytesToStrip) {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: pos, hasEmbeddedCover: false, reason: "below_threshold", buffer: buf };
+  }
+
+  const parseLayer3FrameAt = (off) => {
+    if (off + 4 > buf.length) return null;
+    if (buf[off] !== 0xff || (buf[off + 1] & 0xe0) !== 0xe0) return null;
+    const verBits = (buf[off + 1] >> 3) & 0x3;
+    const layerBits = (buf[off + 1] >> 1) & 0x3;
+    if (verBits === 1 || layerBits !== 1) return null; // strictly MPEG-1/2/2.5 Layer III
+    const brIdx = (buf[off + 2] >> 4) & 0xf;
+    const srBits = (buf[off + 2] >> 2) & 0x3;
+    const padBit = (buf[off + 2] >> 1) & 0x1;
+    if (brIdx < 1 || brIdx > 14 || srBits > 2) return null;
+    const srTable = verBits === 3 ? MPEG1_RATES : verBits === 2 ? MPEG2_RATES : MPEG25_RATES;
+    const brTable = verBits === 3 ? MPEG1_L3_BITRATES : MPEG2_L3_BITRATES;
+    const sampleRate = srTable[srBits];
+    const bitrateKbps = brTable[brIdx];
+    if (!(sampleRate > 0 && bitrateKbps > 0)) return null;
+    const coeff = verBits === 3 ? 144000 : 72000;
+    const frameLen = Math.floor((coeff * bitrateKbps) / sampleRate) + padBit;
+    if (frameLen < 24) return null;
+    return { verBits, layerBits, srBits, sampleRate, bitrateKbps, frameLen };
+  };
+
+  let firstFrameOffset = -1;
+  const searchLimit = Math.min(buf.length - 4, pos + 16384);
+  for (let i = pos; i <= searchLimit; i++) {
+    const f1 = parseLayer3FrameAt(i);
+    if (!f1) continue;
+    const nextOff = i + f1.frameLen;
+    const f2 = parseLayer3FrameAt(nextOff);
+    if (f2 && f2.verBits === f1.verBits && f2.layerBits === f1.layerBits && f2.srBits === f1.srBits) {
+      firstFrameOffset = i;
+      break;
+    }
+  }
+
+  if (firstFrameOffset <= 0 || firstFrameOffset >= buf.length - 32) {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: anyCover, reason: "dual_frame_sync_not_found", buffer: buf };
+  }
+
+  const out = Buffer.from(buf.subarray(firstFrameOffset));
+  const check = inspectMp3Header(out);
+  if (!check.valid || check.hasEmbeddedCover || out.length >= buf.length) {
+    return { changed: false, bytesSaved: 0, firstFrameOffset: 0, hasEmbeddedCover: anyCover, reason: "post_strip_check_failed", buffer: buf };
+  }
+  return {
+    changed: true,
+    bytesSaved: buf.length - out.length,
+    firstFrameOffset,
+    hasEmbeddedCover: anyCover,
+    sampleRate: check.sampleRate,
+    bitrateKbps: check.bitrateKbps,
+    buffer: out,
+  };
+}
+
 export function inspectWavHeader(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 44 || buf.toString("ascii", 0, 4) !== "RIFF" || buf.toString("ascii", 8, 12) !== "WAVE") {
     return { valid: false, sampleRate: 0, channels: 0, bitsPerSample: 0 };

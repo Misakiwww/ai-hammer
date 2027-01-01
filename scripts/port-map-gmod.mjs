@@ -405,11 +405,25 @@ function main() {
       if (illu?.vmfText) finalVmfText = illu.vmfText;
       nodrawRes = nodrawHiddenDetailFaces(finalVmfText);
       if (nodrawRes?.bytes) finalVmfText = Buffer.from(nodrawRes.bytes).toString("utf8");
+      const vmfReferencedMdls = new Set();
+      for (const m of finalVmfText.matchAll(/"model"\s+"([^"]+\.mdl)"/gi)) {
+        vmfReferencedMdls.add(m[1].trim().replaceAll("\\", "/").toLowerCase());
+      }
+      const mdlBboxMap = buildMdlBboxMapFromDirs(
+        fs.existsSync(assetsDir) ? [assetsDir] : [],
+        {
+          referencedModels: vmfReferencedMdls,
+          resolveAssetHeader: (rel, minBytes) => {
+            const h = targetResolver.resolve(rel);
+            return h?.found && h.content && h.content.length >= minBytes ? Buffer.from(h.content.subarray(0, minBytes)) : null;
+          },
+        },
+      );
       dynDownRes = downgradeSafeDynamicProps(finalVmfText, {
+        staticPropCapableModels: mdlBboxMap,
         contentDirs: fs.existsSync(assetsDir) ? [assetsDir] : [],
       });
       if (dynDownRes?.bytes) finalVmfText = Buffer.from(dynDownRes.bytes).toString("utf8");
-      const mdlBboxMap = fs.existsSync(assetsDir) ? buildMdlBboxMapFromDirs([assetsDir]) : new Map();
       fiveTierRes = applyFiveTierStaticPropPolicy(finalVmfText, mdlBboxMap);
       if (fiveTierRes?.bytes) finalVmfText = Buffer.from(fiveTierRes.bytes).toString("utf8");
       spotlightRes = optimizeDynamicLightsAndSpotlights(finalVmfText);

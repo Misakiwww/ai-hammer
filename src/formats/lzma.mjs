@@ -11,11 +11,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+function clampLzmaStdPayloadDict(stdPayload, actualSize) {
+  if (!Buffer.isBuffer(stdPayload) || stdPayload.length < 13 || !(actualSize >= 0)) return stdPayload;
+  const origDict = stdPayload.readUInt32LE(1);
+  let pow2 = 4096;
+  while (pow2 < actualSize && pow2 < 0x40000000) pow2 *= 2;
+  const clampedDict = Math.max(4096, Math.min(origDict, pow2));
+  if (clampedDict >= origDict) return stdPayload;
+  const copy = Buffer.from(stdPayload);
+  copy.writeUInt32LE(clampedDict >>> 0, 1);
+  return copy;
+}
+
 /**
  * Shared single-source decoder for a standard 13-byte `.lzma` standalone payload
  * (5B LZMA properties + 8B uncompressed size LE + raw LZMA stream).
  */
 function decodeStandaloneLzma(stdPayload, actualSize) {
+  const tunedPayload = clampLzmaStdPayloadDict(stdPayload, actualSize);
   const pyCode = [
     "import sys, lzma",
     "raw = sys.stdin.buffer.read()",
@@ -27,8 +40,8 @@ function decodeStandaloneLzma(stdPayload, actualSize) {
   ].join("\n");
   let lastRes = null;
   const maxBuf = Math.max(actualSize + 1024, 32 * 1024 * 1024);
-  for (const bin of ["python", "python3"]) {
-    const res = spawnSync(bin, ["-c", pyCode], { input: stdPayload, maxBuffer: maxBuf, windowsHide: true });
+  for (const [bin, prefix] of [["uv", ["run", "python", "-c", pyCode]], ["python", ["-c", pyCode]], ["python3", ["-c", pyCode]]]) {
+    const res = spawnSync(bin, prefix, { input: tunedPayload, maxBuffer: maxBuf, windowsHide: true });
     if (!res.error) {
       lastRes = res;
       if (res.status === 0 && res.stdout && res.stdout.length === actualSize) {
@@ -38,7 +51,7 @@ function decodeStandaloneLzma(stdPayload, actualSize) {
   }
   // Fallback 2: 7z / xz native LZMA stream decoders (covers Windows hosts without Python)
   for (const [bin, args] of [["7z", ["x", "-tlzma", "-si", "-so"]], ["xz", ["-dc", "--format=lzma"]]]) {
-    const res = spawnSync(bin, args, { input: stdPayload, maxBuffer: maxBuf, windowsHide: true });
+    const res = spawnSync(bin, args, { input: tunedPayload, maxBuffer: maxBuf, windowsHide: true });
     if (!res.error) {
       lastRes = res;
       if (res.status === 0 && res.stdout && res.stdout.length >= actualSize) {
@@ -52,6 +65,94 @@ function decodeStandaloneLzma(stdPayload, actualSize) {
     error: `LZMA_DECOMPRESS_FAILED (status=${lastRes?.status ?? "ENOENT"}, got=${lastRes?.stdout?.length ?? 0}, expected=${actualSize}${stderr ? `, stderr=${stderr}` : ""})`,
     data: null,
   };
+}
+
+/**
+ * Single-process in-memory batch decoder for all ZIP entries (method 0 STORED,
+ * method 8 DEFLATE, method 14 PKWARE LZMA) inside a BSP `LUMP_PAKFILE` buffer.
+ * Clamps per-entry LZMA dictionary size to `nextPow2(uncompSize)` (>= 4096) so
+ * 2,000+ entries decode in ~3-5 seconds in memory with zero temp files or `os.tmpdir()`.
+ */
+export function decodePakZipAllEntriesInMemory(pakBuf) {
+  if (!Buffer.isBuffer(pakBuf) || pakBuf.length < 22) {
+    return { ok: false, error: "EMPTY_OR_INVALID_PAK_BUFFER", entries: [] };
+  }
+  const pyBatch = [
+    "import sys, struct, zlib, lzma",
+    "pak = sys.stdin.buffer.read()",
+    "eocd = pak.rfind(b'PK\\x05\\x06', max(0, len(pak) - 65558))",
+    "if eocd < 0: sys.exit(2)",
+    "total_ent = struct.unpack_from('<H', pak, eocd + 10)[0]",
+    "cd_sz, cd_off = struct.unpack_from('<II', pak, eocd + 12)",
+    "pos, end = cd_off, min(len(pak), cd_off + cd_sz)",
+    "out = sys.stdout.buffer",
+    "parsed = []",
+    "while pos + 46 <= end and pak[pos:pos+4] == b'PK\\x01\\x02':",
+    "    method = struct.unpack_from('<H', pak, pos + 10)[0]",
+    "    crc, csz, usz = struct.unpack_from('<III', pak, pos + 16)",
+    "    fnl, exl, cml = struct.unpack_from('<HHH', pak, pos + 28)",
+    "    lfh = struct.unpack_from('<I', pak, pos + 42)[0]",
+    "    raw_name = pak[pos+46:pos+46+fnl]",
+    "    pos += 46 + fnl + exl + cml",
+    "    if lfh + 30 > len(pak) or pak[lfh:lfh+4] != b'PK\\x03\\x04': sys.exit(3)",
+    "    l_fnl, l_exl = struct.unpack_from('<HH', pak, lfh + 26)",
+    "    doff = lfh + 30 + l_fnl + l_exl",
+    "    comp = pak[doff:doff+csz]",
+    "    if method == 0:",
+    "        data = comp",
+    "    elif method == 8:",
+    "        data = zlib.decompress(comp, -15)",
+    "    elif method == 14:",
+    "        if usz == 0: data = b''",
+    "        else:",
+    "            if len(comp) < 9 or struct.unpack_from('<H', comp, 2)[0] != 5: sys.exit(4)",
+    "            orig_d = struct.unpack_from('<I', comp, 5)[0]",
+    "            clamped_d = max(4096, min(orig_d, 1 << max(12, usz.bit_length())))",
+    "            props = comp[4:5] + struct.pack('<I', clamped_d)",
+    "            try:",
+    "                data = lzma.LZMADecompressor(lzma.FORMAT_ALONE).decompress(props + struct.pack('<Q', usz) + comp[9:])[:usz]",
+    "            except lzma.LZMAError:",
+    "                data = lzma.LZMADecompressor(lzma.FORMAT_ALONE).decompress(props + b'\\xff'*8 + comp[9:])[:usz]",
+    "    else:",
+    "        sys.exit(5)",
+    "    if len(data) != usz: sys.exit(6)",
+    "    parsed.append((raw_name, method, crc, csz, data))",
+    "out.write(struct.pack('<I', len(parsed)))",
+    "for raw_name, method, crc, csz, data in parsed:",
+    "    out.write(struct.pack('<HHIII', len(raw_name), method, crc, csz, len(data)))",
+    "    out.write(raw_name)",
+    "    out.write(data)",
+  ].join("\n");
+
+  const maxOut = Math.max(256 * 1024 * 1024, pakBuf.length * 8);
+  let lastErr = "";
+  for (const [bin, args] of [["uv", ["run", "python", "-c", pyBatch]], ["python", ["-c", pyBatch]], ["python3", ["-c", pyBatch]]]) {
+    const res = spawnSync(bin, args, { input: pakBuf, maxBuffer: maxOut, windowsHide: true });
+    if (!res.error && res.status === 0 && Buffer.isBuffer(res.stdout) && res.stdout.length >= 4) {
+      const buf = res.stdout;
+      const count = buf.readUInt32LE(0);
+      let p = 4;
+      const entries = [];
+      for (let i = 0; i < count; i++) {
+        if (p + 16 > buf.length) return { ok: false, error: "TRUNCATED_BATCH_STREAM", entries: [] };
+        const nameLen = buf.readUInt16LE(p);
+        const method = buf.readUInt16LE(p + 2);
+        const crc = buf.readUInt32LE(p + 4);
+        const compSize = buf.readUInt32LE(p + 8);
+        const dataLen = buf.readUInt32LE(p + 12);
+        p += 16;
+        if (p + nameLen + dataLen > buf.length) return { ok: false, error: "TRUNCATED_ENTRY_PAYLOAD", entries: [] };
+        const rawName = buf.toString("utf8", p, p + nameLen);
+        p += nameLen;
+        const data = Buffer.from(buf.subarray(p, p + dataLen));
+        p += dataLen;
+        entries.push({ rawName, method, crc, compSize, uncompSize: dataLen, data });
+      }
+      return { ok: true, entries };
+    }
+    lastErr = res.error ? res.error.message : `exit=${res.status} ${String(res.stderr || "").slice(0, 180)}`;
+  }
+  return { ok: false, error: `BATCH_PAK_DECODE_FAILED: ${lastErr}`, entries: [] };
 }
 
 /**

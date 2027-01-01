@@ -316,3 +316,175 @@ export function analyzeVtfAlphaDistribution(vtfBuffer, { maxMidAlphaRatio = 0.02
     transparentRatio, midAlphaRatio, isBinaryCutout,
   };
 }
+
+/**
+ * 100% bit-exact RGB lossless VTF DXT3(14) / DXT5(15) -> DXT1(13) converter.
+ *
+ * Leaf pure-Buffer primitive (Blueprint v3 B3 + RS1 + N1). Converts ONLY when:
+ *   1. VTF 7.0..7.4, single-frame (`frames === 1`), 2D (`depth === 1`), `w >= 4 && h >= 4`,
+ *      not cubemap (`!(flags & 0x4000)`), not SSBUMP (`!(flags & 0x08000000)`), format 14 or 15.
+ *   2. Exact mip chain byte span `imageDataOffset + totalBlocks * 16 <= imageDataEnd <= buf.length`.
+ *   3. Across ALL `mipCount` levels, ALL `totalBlocks` blocks, and ALL 16 texels (including
+ *      non-multiple-of-4 boundary padding texels), decoded integer BC2/BC3 alpha === 255
+ *      (using hardware integer floor `Math.floor` so `254` never rounds up to `255`, and
+ *      catching `a0 === 255 && a1 === 255 && index === 6` -> `alpha === 0`).
+ *   4. Every 8-byte color sub-block satisfies `c0 > c1` (copied verbatim) or `c0 === c1`
+ *      (normalized to `indices = 0x00000000` so BC1 1-bit punch-through `index === 3` never fires);
+ *      Fail-Closed skips the entire VTF if any block has `c0 < c1`.
+ *   5. Preserves `[0, imageDataOffset)` (headerSize & lowRes DXT1 thumbnail) and trailing suffix
+ *      `[imageDataOffset + totalBlocks * 16, buf.length)` (padding & VTF_RSRC_SHEET / KVD data),
+ *      shifts trailing non-inline resource offsets by `-(totalBlocks * 8)`, strips `'CRC'`
+ *      (`0x43, 0x52, 0x43`) entry in-place without changing `headerSize`, updates format to `13`,
+ *      and clears `ONEBITALPHA (0x1000) | EIGHTBITALPHA (0x2000) | HINT_DXT5 (0x0020)`.
+ */
+export function convertOpaqueDxtToDxt1Lossless(vtfBuffer) {
+  if (!(vtfBuffer instanceof Uint8Array) || vtfBuffer.length < 64) {
+    return { changed: false, reason: "invalid_buffer", bytesSaved: 0, buffer: vtfBuffer };
+  }
+  const b = Buffer.isBuffer(vtfBuffer) ? vtfBuffer : Buffer.from(vtfBuffer);
+  if (b.toString("ascii", 0, 4) !== "VTF\0") {
+    return { changed: false, reason: "invalid_vtf_magic", bytesSaved: 0, buffer: b };
+  }
+  const info = getVtfImageDataRange(b, { allowAnimated: false });
+  if (!info) {
+    return { changed: false, reason: "unsupported_vtf_layout", bytesSaved: 0, buffer: b };
+  }
+  const { verMaj, verMin, headerSize, w, h, flags, frames, fmtId, mipCount, imageDataOffset, imageDataEnd } = info;
+  if (verMaj !== 7 || verMin > 4 || headerSize < 64) {
+    return { changed: false, reason: "unsupported_vtf_version", bytesSaved: 0, buffer: b };
+  }
+  if (fmtId !== 14 && fmtId !== 15) {
+    return { changed: false, reason: "not_dxt3_or_dxt5", bytesSaved: 0, buffer: b };
+  }
+  if (w < 4 || h < 4 || w > 8192 || h > 8192 || frames !== 1) {
+    return { changed: false, reason: "dimensions_below_4x4_or_animated", bytesSaved: 0, buffer: b };
+  }
+  if ((flags & 0x4000) !== 0 || (flags & 0x08000000) !== 0) {
+    return { changed: false, reason: "envmap_or_ssbump_protected", bytesSaved: 0, buffer: b };
+  }
+
+  let totalBlocks = 0;
+  for (let m = mipCount - 1; m >= 0; m--) {
+    const mw = Math.max(1, w >> m);
+    const mh = Math.max(1, h >> m);
+    totalBlocks += Math.max(1, (mw + 3) >> 2) * Math.max(1, (mh + 3) >> 2);
+  }
+  const oldImgBytes = totalBlocks * 16;
+  const newImgBytes = totalBlocks * 8;
+  const deltaBytes = oldImgBytes - newImgBytes;
+  if (totalBlocks <= 0 || imageDataOffset + oldImgBytes > imageDataEnd || imageDataEnd > b.length) {
+    return { changed: false, reason: "image_data_bounds_mismatch", bytesSaved: 0, buffer: b };
+  }
+
+  if (verMin >= 3) {
+    const numRes = b.readUInt32LE(68);
+    if (80 + numRes * 8 > headerSize || headerSize > imageDataOffset) {
+      return { changed: false, reason: "corrupt_resource_directory", bytesSaved: 0, buffer: b };
+    }
+    for (let i = 0; i < numRes; i++) {
+      const ro = 80 + i * 8;
+      const rFlags = b[ro + 3];
+      const rOff = b.readUInt32LE(ro + 4);
+      if ((rFlags & 0x02) === 0 && rOff > imageDataOffset && rOff < imageDataOffset + oldImgBytes) {
+        return { changed: false, reason: "overlapping_resource_offset", bytesSaved: 0, buffer: b };
+      }
+    }
+  }
+
+  const dxt1Payload = Buffer.allocUnsafe(newImgBytes);
+  const pal = new Uint8Array(8);
+  for (let bi = 0; bi < totalBlocks; bi++) {
+    const srcOff = imageDataOffset + bi * 16;
+    if (fmtId === 14) {
+      // DXT3: 64-bit explicit 4-bit alpha must be all 0xF (15 * 17 === 255)
+      if (b.readUInt32LE(srcOff) !== 0xffffffff || b.readUInt32LE(srcOff + 4) !== 0xffffffff) {
+        return { changed: false, reason: "non_opaque_dxt3_alpha", bytesSaved: 0, buffer: b };
+      }
+    } else {
+      // DXT5: decode full 8-entry integer BC3 LUT and verify all 16 3-bit indices === 255
+      const a0 = b[srcOff];
+      const a1 = b[srcOff + 1];
+      if (a0 < 255 && a1 < 255) {
+        return { changed: false, reason: "non_opaque_dxt5_endpoints", bytesSaved: 0, buffer: b };
+      }
+      pal[0] = a0;
+      pal[1] = a1;
+      if (a0 > a1) {
+        for (let k = 1; k <= 6; k++) pal[k + 1] = Math.floor(((7 - k) * a0 + k * a1) / 7);
+      } else {
+        for (let k = 1; k <= 4; k++) pal[k + 1] = Math.floor(((5 - k) * a0 + k * a1) / 5);
+        pal[6] = 0;
+        pal[7] = 255;
+      }
+      const lo24 = b[srcOff + 2] | (b[srcOff + 3] << 8) | (b[srcOff + 4] << 16);
+      const hi24 = b[srcOff + 5] | (b[srcOff + 6] << 8) | (b[srcOff + 7] << 16);
+      for (let p = 0; p < 8; p++) {
+        if (pal[(lo24 >> (p * 3)) & 7] !== 255 || pal[(hi24 >> (p * 3)) & 7] !== 255) {
+          return { changed: false, reason: "non_opaque_dxt5_texel", bytesSaved: 0, buffer: b };
+        }
+      }
+    }
+
+    const c0 = b.readUInt16LE(srcOff + 8);
+    const c1 = b.readUInt16LE(srcOff + 10);
+    if (c0 < c1) {
+      return { changed: false, reason: "c0_lt_c1_bc1_incompatible", bytesSaved: 0, buffer: b };
+    }
+    const dstOff = bi * 8;
+    dxt1Payload.writeUInt16LE(c0, dstOff);
+    dxt1Payload.writeUInt16LE(c1, dstOff + 2);
+    if (c0 === c1) {
+      dxt1Payload.writeUInt32LE(0x00000000, dstOff + 4);
+    } else {
+      dxt1Payload.writeUInt32LE(b.readUInt32LE(srcOff + 12), dstOff + 4);
+    }
+  }
+
+  const prefix = Buffer.from(b.subarray(0, imageDataOffset));
+  const suffix = b.subarray(imageDataOffset + oldImgBytes);
+
+  // Patch VTF header fields on prefix copy (never mutating headerSize at offset 12)
+  const cleanFlags = (flags & ~(0x1000 | 0x2000 | 0x0020)) >>> 0;
+  prefix.writeUInt32LE(cleanFlags, 20);
+  prefix.writeInt32LE(13, 52); // IMAGE_FORMAT_DXT1
+
+  if (verMin >= 3) {
+    const numRes = prefix.readUInt32LE(68);
+    const keptEntries = [];
+    for (let i = 0; i < numRes; i++) {
+      const ro = 80 + i * 8;
+      const t0 = prefix[ro], t1 = prefix[ro + 1], t2 = prefix[ro + 2];
+      const rFlags = prefix[ro + 3];
+      let rOff = prefix.readUInt32LE(ro + 4);
+      // Strip stale 'CRC' (0x43, 0x52, 0x43) entry while keeping headerSize untouched
+      if (t0 === 0x43 && t1 === 0x52 && t2 === 0x43) {
+        continue;
+      }
+      if ((rFlags & 0x02) === 0 && rOff >= imageDataOffset + oldImgBytes) {
+        rOff -= deltaBytes;
+      }
+      const entryBuf = Buffer.allocUnsafe(8);
+      entryBuf[0] = t0;
+      entryBuf[1] = t1;
+      entryBuf[2] = t2;
+      entryBuf[3] = rFlags;
+      entryBuf.writeUInt32LE(rOff >>> 0, 4);
+      keptEntries.push(entryBuf);
+    }
+    prefix.fill(0, 80, 80 + numRes * 8);
+    for (let i = 0; i < keptEntries.length; i++) {
+      keptEntries[i].copy(prefix, 80 + i * 8);
+    }
+    prefix.writeUInt32LE(keptEntries.length, 68);
+  }
+
+  const out = Buffer.concat([prefix, dxt1Payload, suffix]);
+  return {
+    changed: true,
+    fromFormat: fmtId === 14 ? "DXT3" : "DXT5",
+    toFormat: "DXT1",
+    totalBlocks,
+    bytesSaved: b.length - out.length,
+    buffer: out,
+  };
+}

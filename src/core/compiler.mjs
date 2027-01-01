@@ -670,9 +670,26 @@ export function packListIntoBsp({bspPath,packListPath,outBspPath=null,existingEn
   .sort((a,b)=>a[0].localeCompare(b[0]))
   .map(([name,data])=>({name,data}));
  const zipBuf=buildStoredZip(sortedEntries);
- const pad=(4-(bspBuf.length%4))%4;
- const newPakOff=bspBuf.length+pad;
- const outBuf=Buffer.concat([bspBuf,Buffer.alloc(pad,0),zipBuf]);
+ const oldPakOff=bspBuf.readInt32LE(8+40*16);
+ const oldPakLen=bspBuf.readInt32LE(12+40*16);
+ let maxOtherEnd=1036;
+ for(let i=0;i<64;i++){
+  if(i===40)continue;
+  const lo=bspBuf.readInt32LE(8+i*16);
+  const ll=bspBuf.readInt32LE(12+i*16);
+  if(ll>0&&lo+ll>maxOtherEnd)maxOtherEnd=lo+ll;
+ }
+ let baseBuf=bspBuf;
+ if(oldPakLen>0&&oldPakOff>=maxOtherEnd&&oldPakOff+oldPakLen<=bspBuf.length){
+  let tailAllZero=true;
+  for(let k=oldPakOff+oldPakLen;k<bspBuf.length;k++){
+   if(bspBuf[k]!==0){tailAllZero=false;break;}
+  }
+  if(tailAllZero)baseBuf=bspBuf.subarray(0,oldPakOff);
+ }
+ const pad=(4-(baseBuf.length%4))%4;
+ const newPakOff=baseBuf.length+pad;
+ const outBuf=Buffer.concat([baseBuf,Buffer.alloc(pad,0),zipBuf]);
  outBuf.writeInt32LE(newPakOff,8+40*16);
  outBuf.writeInt32LE(zipBuf.length,12+40*16);
  for(let i=0;i<64;i++){
