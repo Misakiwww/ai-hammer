@@ -322,7 +322,7 @@ export function auditUncompressedBspLightingAndEntities(bspBuf) {
 /**
  * Pack clean assets with `bspzip -addlist`, then losslessly LZMA-compress with `bspzip -repack -compress`.
  */
-export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPath, packListPath, outputBspPath, compress = true }) {
+export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, repackCandidates = [], rawBspPath, packListPath, outputBspPath, compress = true }) {
   const r1 = spawnSync(bspzipExe, ["-addlist", rawBspPath, packListPath, outputBspPath], {
     encoding: "utf8",
     windowsHide: true,
@@ -349,13 +349,27 @@ export function packAndCompressBsp({ bspzipExe, repackBspzipExe = null, rawBspPa
   let finalBytes = packedBytes;
   let compressed = false;
   if (compress) {
-    const candidates = [repackBspzipExe, bspzipExe].filter((p) => p && fs.existsSync(p));
+    const rawCandidates = [
+      ...(Array.isArray(repackCandidates) ? repackCandidates : []),
+      repackBspzipExe,
+      bspzipExe,
+    ];
+    const candidates = [...new Set(rawCandidates.filter((p) => p && fs.existsSync(p)))];
     let ok = false;
     let lastErr = "";
     for (const exe of candidates) {
+      const env = { ...process.env };
+      if (/Counter-Strike Source/i.test(exe)) {
+        const cssRoot = exe.replace(/[\\/]bin(?:[\\/]x64)?[\\/]bspzip\.exe$/i, "");
+        const cstrikeDir = path.join(cssRoot, "cstrike");
+        if (fs.existsSync(path.join(cstrikeDir, "gameinfo.txt"))) {
+          env.VPROJECT = cstrikeDir;
+        }
+      }
       const r2 = spawnSync(exe, ["-repack", "-compress", outputBspPath], {
         encoding: "utf8",
         windowsHide: true,
+        env,
         maxBuffer: 64 * 1024 * 1024,
       });
       if (r2.status === 0) {

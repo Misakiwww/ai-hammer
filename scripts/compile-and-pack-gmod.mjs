@@ -256,11 +256,14 @@ function main() {
   writePackListFile(packListPath, packScan.kept);
   const win64Bspzip = path.join(binDir, "win64", "bspzip.exe");
   const primaryBspzip = fs.existsSync(win64Bspzip) ? win64Bspzip : path.join(binDir, "bspzip.exe");
+  const cssX64Bspzip = cssRoot ? path.join(cssRoot, "bin", "x64", "bspzip.exe") : null;
+  const css32Bspzip = cssRoot ? path.join(cssRoot, "bin", "bspzip.exe") : null;
   const packRes = packAndCompressBsp({
     bspzipExe: primaryBspzip,
-    repackBspzipExe: fs.existsSync(win64Bspzip)
-      ? win64Bspzip
-      : (cssRoot ? path.join(cssRoot, "bin", "bspzip.exe") : null),
+    repackBspzipExe: (cssX64Bspzip && fs.existsSync(cssX64Bspzip))
+      ? cssX64Bspzip
+      : (fs.existsSync(win64Bspzip) ? win64Bspzip : css32Bspzip),
+    repackCandidates: [cssX64Bspzip, css32Bspzip, win64Bspzip, path.join(binDir, "bspzip.exe")],
     rawBspPath: rawBsp,
     packListPath,
     outputBspPath: packedBsp,
