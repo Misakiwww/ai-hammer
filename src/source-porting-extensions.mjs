@@ -19,6 +19,7 @@ import {
 import {
   auditEmbeddedModelsIntegrity,
   inspectMdlHeader,
+  isMultiBoneV49Mdl,
 } from "./formats/mdl.mjs";
 
 export {
@@ -34,6 +35,7 @@ export {
   resolveTargetMp3BitrateKbps,
   auditEmbeddedModelsIntegrity,
   inspectMdlHeader,
+  isMultiBoneV49Mdl,
 };
 
 export const PORTING_EXTENSIONS_SCHEMA = "source1-porting-extensions-v1";
@@ -338,6 +340,8 @@ export function auditSoundscapesParticlesAndModels(assetDir) {
       mdlScanned: 0,
       mdlV49Count: 0,
       mdlV49List: [],
+      preservedMultiBoneV49Count: 0,
+      preservedMultiBoneV49List: [],
       corruptedModels: [],
       missingModelCompanions: [],
       pcfScanned: 0,
@@ -383,6 +387,8 @@ export function auditSoundscapesParticlesAndModels(assetDir) {
     mdlScanned: mdlAudit.mdlScanned,
     mdlV49Count: mdlAudit.mdlV49List.length,
     mdlV49List: mdlAudit.mdlV49List,
+    preservedMultiBoneV49Count: mdlAudit.preservedMultiBoneV49List.length,
+    preservedMultiBoneV49List: mdlAudit.preservedMultiBoneV49List,
     corruptedModels: mdlAudit.corruptedModels,
     missingModelCompanions: mdlAudit.missingModelCompanions,
     pcfScanned,
@@ -1620,6 +1626,7 @@ export function enforceStrictAssetGate({
   const missingVtfs = [];
   const missingModels = [];
   const v49Models = [];
+  const preservedMultiBoneV49Models = [];
   const incompatibleVtfs = [];
 
   const IGNORED_VTF = new Set([
@@ -1686,8 +1693,16 @@ export function enforceStrictAssetGate({
     if (!hit?.found) {
       missingModels.push(mdl);
     } else if (hit.content && hit.content.length >= 8 && Buffer.from(hit.content).toString("ascii", 0, 4) === "IDST") {
-      const ver = Buffer.from(hit.content).readInt32LE(4);
-      if (ver >= 49) v49Models.push({ path: mdl, version: ver });
+      const mdlBuf = Buffer.from(hit.content);
+      const ver = mdlBuf.readInt32LE(4);
+      if (ver >= 49) {
+        const hdr = inspectMdlHeader(mdlBuf);
+        if (isMultiBoneV49Mdl(hdr)) {
+          preservedMultiBoneV49Models.push({ path: mdl, version: ver, numBones: hdr.numBones });
+        } else {
+          v49Models.push({ path: mdl, version: ver, numBones: hdr.numBones });
+        }
+      }
     }
   }
 
@@ -1724,6 +1739,7 @@ export function enforceStrictAssetGate({
     missingVtfs,
     missingModels,
     v49Models,
+    preservedMultiBoneV49Models,
     incompatibleVtfs,
     downgradeLedger: [...downgradeLedger],
   };
@@ -1882,7 +1898,9 @@ export function extractAndPortCsgoModel(mdlRelPath, {
     return { ok: false, reason: "invalid_mdl_header", path: normMdl };
   }
   const origVer = mdlBuf.readInt32LE(4);
-  if (origVer >= 49) mdlBuf.writeInt32LE(48, 4);
+  const hdr = inspectMdlHeader(mdlBuf);
+  const preservedMultiBoneV49 = origVer >= 49 && isMultiBoneV49Mdl(hdr);
+  if (origVer >= 49 && !preservedMultiBoneV49) mdlBuf.writeInt32LE(48, 4);
 
   const written = [];
   const writeOut = (rel, data) => {
@@ -1926,7 +1944,9 @@ export function extractAndPortCsgoModel(mdlRelPath, {
     ok: true,
     path: normMdl,
     fromVersion: origVer,
-    toVersion: origVer >= 49 ? 48 : origVer,
+    toVersion: origVer >= 49 && !preservedMultiBoneV49 ? 48 : origVer,
+    preservedMultiBoneV49,
+    numBones: hdr.numBones,
     writtenCount: written.length + matRes.written.length,
     extractedMats: matRes.extractedMats,
     missingMats: matRes.missingMats,
@@ -2056,6 +2076,7 @@ export function recoverAndPortCsgoModels({
   const portedModels = [];
   const extractedModels = [];
   const downgradedExistingModels = [];
+  const preservedMultiBoneV49Models = [];
   const missingModels = [];
   let writtenCount = 0;
 
@@ -2066,9 +2087,14 @@ export function recoverAndPortCsgoModels({
       if (buf.length >= 8 && buf.toString("ascii", 0, 4) === "IDST") {
         const ver = buf.readInt32LE(4);
         if (ver >= 49) {
-          buf.writeInt32LE(48, 4);
-          if (!dryRun) writeFileSync(localMdl, buf);
-          downgradedExistingModels.push({ path: mdlRel, fromVersion: ver, toVersion: 48 });
+          const hdr = inspectMdlHeader(buf);
+          if (isMultiBoneV49Mdl(hdr)) {
+            preservedMultiBoneV49Models.push({ path: mdlRel, version: ver, numBones: hdr.numBones });
+          } else {
+            buf.writeInt32LE(48, 4);
+            if (!dryRun) writeFileSync(localMdl, buf);
+            downgradedExistingModels.push({ path: mdlRel, fromVersion: ver, toVersion: 48 });
+          }
         }
         const matRes = recoverMdlMaterials(buf, {
           resolveCsgoAsset: (rel) => csgoResolver.resolve(rel),
@@ -2094,6 +2120,9 @@ export function recoverAndPortCsgoModels({
     });
     if (res.ok) {
       extractedModels.push(res);
+      if (res.preservedMultiBoneV49) {
+        preservedMultiBoneV49Models.push({ path: mdlRel, version: res.fromVersion, numBones: res.numBones });
+      }
       portedModels.push(mdlRel);
       writtenCount += res.writtenCount;
     } else {
@@ -2107,6 +2136,7 @@ export function recoverAndPortCsgoModels({
     portedModels,
     extractedModels,
     downgradedExistingModels,
+    preservedMultiBoneV49Models,
     missingModels,
     writtenCount,
     ok: missingModels.length === 0,

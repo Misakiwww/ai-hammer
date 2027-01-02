@@ -9,7 +9,12 @@ import {
   optimizeDynamicLightsAndSpotlights,
   sanitizeServerCrashHazards,
 } from "../src/map-root-optimizer.mjs";
-import { triageMapIntegrity } from "../../../Ported-Maps/triage-map-integrity.mjs";
+const TRIAGE_URL = new URL("../../../Ported-Maps/triage-map-integrity.mjs", import.meta.url);
+let triageMapIntegrity = null;
+if (fs.existsSync(TRIAGE_URL)) {
+  const mod = await import(TRIAGE_URL.href);
+  triageMapIntegrity = mod.triageMapIntegrity;
+}
 
 const SAMPLE_VMF_HAZARDS_AND_SPOTLIGHTS = `versioninfo
 {
@@ -223,7 +228,11 @@ test("buildMdlBboxMapFromDirs parses IDST header bbox and feeds applyFiveTierSta
   }
 });
 
-test("triageMapIntegrity distinguishes LIVE_MISSING_DEST vs DEAD_OFFMAP_LEFTOVER and V0/V1/V2 scripts", () => {
+test("triageMapIntegrity distinguishes LIVE_MISSING_DEST vs DEAD_OFFMAP_LEFTOVER and V0/V1/V2 scripts", (t) => {
+  if (!triageMapIntegrity) {
+    t.skip("external Ported-Maps/triage-map-integrity.mjs not present in standalone checkout");
+    return;
+  }
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ai-hammer-triage-"));
   try {
     const vscriptDir = path.join(tmpDir, "assets", "scripts", "vscripts", "demo");

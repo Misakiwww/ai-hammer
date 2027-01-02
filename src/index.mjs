@@ -104,6 +104,7 @@ export {
 export {
   auditEmbeddedModelsIntegrity,
   inspectMdlHeader,
+  isMultiBoneV49Mdl,
 } from "./formats/mdl.mjs";
 export { repairEmptyBrushEntities } from "./porting/empty-brush-repair.mjs";
 export {

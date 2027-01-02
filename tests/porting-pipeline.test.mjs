@@ -21,6 +21,8 @@ test("P0: isCsgoDeadPakAsset and collectCleanPackEntries strip .vhv/.dds/.nut/.k
   assert.equal(isCsgoDeadPakAsset("resource/overviews/sample_map_radar.dds"), true);
   assert.equal(isCsgoDeadPakAsset("scripts/vscripts/foo.nut"), true);
   assert.equal(isCsgoDeadPakAsset("maps/sample_map.nav"), true);
+  assert.equal(isCsgoDeadPakAsset("detail.vbsp"), true);
+  assert.equal(isCsgoDeadPakAsset("maps/detail.vbsp"), true);
   assert.equal(isCsgoDeadPakAsset("materials/custom/blocks/wall_03.vtf"), false);
   assert.equal(isCsgoDeadPakAsset("sound/custom_map/music.mp3"), false);
 
@@ -31,12 +33,13 @@ test("P0: isCsgoDeadPakAsset and collectCleanPackEntries strip .vhv/.dds/.nut/.k
     fs.writeFileSync(path.join(tmp, "materials", "lego", "wall.vtf"), Buffer.alloc(1024));
     fs.writeFileSync(path.join(tmp, "sp_hdr_0.vhv"), Buffer.alloc(4096));
     fs.writeFileSync(path.join(tmp, "resource", "overviews", "map_radar.dds"), Buffer.alloc(2048));
+    fs.writeFileSync(path.join(tmp, "detail.vbsp"), Buffer.alloc(512));
 
     const res = collectCleanPackEntries(tmp);
     assert.equal(res.kept.length, 1);
     assert.equal(res.kept[0].rel, "materials/lego/wall.vtf");
-    assert.equal(res.pruned.length, 2);
-    assert.equal(res.prunedBytes, 6144);
+    assert.equal(res.pruned.length, 3);
+    assert.equal(res.prunedBytes, 6656);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

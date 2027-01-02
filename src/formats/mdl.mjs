@@ -14,16 +14,53 @@ export const MDL_MIN_HEADER_BYTES = 240; // covers studiohdr_t through numbodypa
  */
 export function inspectMdlHeader(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 16) {
-    return { valid: false, reason: "truncated_header", version: 0, declaredLength: 0, numBodyparts: 0, bodypartIndex: 0 };
+    return {
+      valid: false,
+      reason: "truncated_header",
+      version: 0,
+      declaredLength: 0,
+      flags: 0,
+      numBones: 0,
+      numLocalAnim: 0,
+      numLocalSeq: 0,
+      numBodyparts: 0,
+      bodypartIndex: 0,
+    };
   }
   if (buf.toString("ascii", 0, 4) !== "IDST") {
-    return { valid: false, reason: "invalid_mdl_magic", version: 0, declaredLength: 0, numBodyparts: 0, bodypartIndex: 0 };
+    return {
+      valid: false,
+      reason: "invalid_mdl_magic",
+      version: 0,
+      declaredLength: 0,
+      flags: 0,
+      numBones: 0,
+      numLocalAnim: 0,
+      numLocalSeq: 0,
+      numBodyparts: 0,
+      bodypartIndex: 0,
+    };
   }
   const version = buf.readInt32LE(4);
   if (buf.length < MDL_MIN_HEADER_BYTES) {
-    return { valid: false, reason: "header_too_small", version, declaredLength: 0, numBodyparts: 0, bodypartIndex: 0 };
+    return {
+      valid: false,
+      reason: "header_too_small",
+      version,
+      declaredLength: 0,
+      flags: 0,
+      numBones: 0,
+      numLocalAnim: 0,
+      numLocalSeq: 0,
+      numBodyparts: 0,
+      bodypartIndex: 0,
+    };
   }
   const declaredLength = buf.readInt32LE(76);
+  const flags = buf.readInt32LE(152);
+  const numBones = buf.readInt32LE(156);
+  const numLocalAnim = buf.readInt32LE(180);
+  const numLocalSeq = buf.readInt32LE(188);
   const numBodyparts = buf.readInt32LE(232);
   const bodypartIndex = buf.readInt32LE(236);
 
@@ -34,6 +71,10 @@ export function inspectMdlHeader(buf) {
       version,
       declaredLength,
       actualLength: buf.length,
+      flags,
+      numBones,
+      numLocalAnim,
+      numLocalSeq,
       numBodyparts,
       bodypartIndex,
     };
@@ -45,6 +86,10 @@ export function inspectMdlHeader(buf) {
       version,
       declaredLength,
       actualLength: buf.length,
+      flags,
+      numBones,
+      numLocalAnim,
+      numLocalSeq,
       numBodyparts,
       bodypartIndex,
     };
@@ -56,6 +101,10 @@ export function inspectMdlHeader(buf) {
       version,
       declaredLength,
       actualLength: buf.length,
+      flags,
+      numBones,
+      numLocalAnim,
+      numLocalSeq,
       numBodyparts,
       bodypartIndex,
     };
@@ -67,9 +116,25 @@ export function inspectMdlHeader(buf) {
     version,
     declaredLength,
     actualLength: buf.length,
+    flags,
+    numBones,
+    numLocalAnim,
+    numLocalSeq,
     numBodyparts,
     bodypartIndex,
   };
+}
+
+/**
+ * Returns true if the MDL is a valid multi-bone StudioMDL v49+ model (`numBones > 1`).
+ * GMod x64 `studiorender.dll` natively parses multi-bone animated v49 models as v49;
+ * blindly patching their header version down to 48 causes an out-of-bounds crash
+ * (`studiorender.dll + 0x6e7ac`, 0xC0000005). Only single-bone static v49 models
+ * (`numBones <= 1`) should be header-patched to v48.
+ */
+export function isMultiBoneV49Mdl(bufOrHeader) {
+  const hdr = Buffer.isBuffer(bufOrHeader) ? inspectMdlHeader(bufOrHeader) : bufOrHeader;
+  return Boolean(hdr && hdr.valid && hdr.version >= 49 && hdr.numBones > 1);
 }
 
 function isAnimationOnlyMdl(relPath, header) {
@@ -82,19 +147,22 @@ function isAnimationOnlyMdl(relPath, header) {
 /**
  * Audit all embedded `.mdl` files under `assetDir` (typically `models/`) for:
  *  - High version (`version >= maxVersion + 1`, default v49+ incompatible with stock GMod)
+ *    with optional exemption (`allowMultiBoneV49 = true`) for valid multi-bone v49 models
+ *    that GMod x64 renders natively and must NOT be header-patched to v48
  *  - Corrupted/truncated StudioMDL binary headers
  *  - Missing non-empty `.vvd` or `.dx90.vtx` (or `.vtx`) companion files for mesh-bearing models
  *    (explicitly exempting animation-only `*_anm.mdl` / `numBodyparts === 0` routing models)
  */
-export function auditEmbeddedModelsIntegrity(assetDir, { maxVersion = 48 } = {}) {
+export function auditEmbeddedModelsIntegrity(assetDir, { maxVersion = 48, allowMultiBoneV49 = true } = {}) {
   const root = resolve(assetDir);
   const mdlV49List = [];
+  const preservedMultiBoneV49List = [];
   const corruptedModels = [];
   const missingModelCompanions = [];
   let mdlScanned = 0;
 
   if (!existsSync(root)) {
-    return { mdlScanned: 0, mdlV49List, corruptedModels, missingModelCompanions };
+    return { mdlScanned: 0, mdlV49List, preservedMultiBoneV49List, corruptedModels, missingModelCompanions };
   }
 
   const walk = (dir) => {
@@ -110,7 +178,11 @@ export function auditEmbeddedModelsIntegrity(assetDir, { maxVersion = 48 } = {})
       const buf = readFileSync(full);
       const hdr = inspectMdlHeader(buf);
       if (hdr.version > maxVersion) {
-        mdlV49List.push({ file: rel, version: hdr.version });
+        if (allowMultiBoneV49 && isMultiBoneV49Mdl(hdr)) {
+          preservedMultiBoneV49List.push({ file: rel, version: hdr.version, numBones: hdr.numBones });
+        } else {
+          mdlV49List.push({ file: rel, version: hdr.version, numBones: hdr.numBones });
+        }
       }
       if (!hdr.valid) {
         corruptedModels.push({ file: rel, reason: hdr.reason, version: hdr.version, actualLength: buf.length });
@@ -138,5 +210,5 @@ export function auditEmbeddedModelsIntegrity(assetDir, { maxVersion = 48 } = {})
   };
 
   walk(root);
-  return { mdlScanned, mdlV49List, corruptedModels, missingModelCompanions };
+  return { mdlScanned, mdlV49List, preservedMultiBoneV49List, corruptedModels, missingModelCompanions };
 }

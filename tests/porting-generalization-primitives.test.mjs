@@ -23,7 +23,15 @@ import {
   repairSkyVmtMissingBaseTextures,
 } from "../src/source-porting-extensions.mjs";
 import { inspectMp3Header } from "../src/formats/audio.mjs";
-import { auditEmbeddedModelsIntegrity, inspectMdlHeader } from "../src/formats/mdl.mjs";
+import {
+  auditEmbeddedModelsIntegrity,
+  inspectMdlHeader,
+  isMultiBoneV49Mdl,
+} from "../src/formats/mdl.mjs";
+import {
+  enforceStrictAssetGate,
+  recoverAndPortCsgoModels,
+} from "../src/source-porting-extensions.mjs";
 import { repairEmptyBrushEntities } from "../src/porting/empty-brush-repair.mjs";
 import {
   decodeVisRow,
@@ -115,12 +123,13 @@ function buildVisLump(pvsRows, pasRows) {
   return Buffer.concat(chunks);
 }
 
-function buildSyntheticMdl({ version = 48, numBodyparts = 1, truncate = false } = {}) {
-  const totalLen = 280;
+function buildSyntheticMdl({ version = 48, numBones = 1, numBodyparts = 1, truncate = false } = {}) {
+  const totalLen = 408;
   const buf = Buffer.alloc(truncate ? 250 : totalLen, 0);
   buf.write("IDST", 0, "ascii");
   buf.writeInt32LE(version, 4);
   buf.writeInt32LE(totalLen, 76);
+  buf.writeInt32LE(numBones, 156);
   buf.writeInt32LE(numBodyparts, 232);
   buf.writeInt32LE(numBodyparts > 0 ? 240 : 0, 236);
   return buf;
@@ -562,6 +571,76 @@ test("WS-B.2: auditEmbeddedModelsIntegrity catches corrupted/v49/missing-compani
     assert.equal(combined.mdlV49Count, 1);
     assert.equal(combined.corruptedModels.length, 1);
     assert.equal(combined.missingModelCompanions.length, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("WS-B.2b: multi-bone v49 MDLs stay v49 while single-bone v49 MDLs downgrade to v48 and pass asset gates", () => {
+  const tmp = makeTempDir();
+  try {
+    const modelsDir = path.join(tmp, "models", "scp");
+    fs.mkdirSync(modelsDir, { recursive: true });
+
+    const singleBoneV49 = buildSyntheticMdl({ version: 49, numBones: 1, numBodyparts: 1 });
+    const multiBoneV49 = buildSyntheticMdl({ version: 49, numBones: 32, numBodyparts: 1 });
+
+    assert.equal(inspectMdlHeader(singleBoneV49).numBones, 1);
+    assert.equal(inspectMdlHeader(multiBoneV49).numBones, 32);
+    assert.equal(isMultiBoneV49Mdl(singleBoneV49), false);
+    assert.equal(isMultiBoneV49Mdl(multiBoneV49), true);
+
+    const staticPath = path.join(modelsDir, "static_prop.mdl");
+    const animatedPath = path.join(modelsDir, "scp_096.mdl");
+    fs.writeFileSync(staticPath, singleBoneV49);
+    fs.writeFileSync(path.join(modelsDir, "static_prop.vvd"), Buffer.alloc(32, 1));
+    fs.writeFileSync(path.join(modelsDir, "static_prop.dx90.vtx"), Buffer.alloc(32, 1));
+    fs.writeFileSync(animatedPath, multiBoneV49);
+    fs.writeFileSync(path.join(modelsDir, "scp_096.vvd"), Buffer.alloc(32, 1));
+    fs.writeFileSync(path.join(modelsDir, "scp_096.dx90.vtx"), Buffer.alloc(32, 1));
+
+    const vmf = `world\n{\n}\nentity\n{\n\t"classname" "prop_static"\n\t"model" "models/scp/static_prop.mdl"\n}\nentity\n{\n\t"classname" "prop_dynamic"\n\t"model" "models/scp/scp_096.mdl"\n}\n`;
+
+    // Before recoverAndPortCsgoModels: audit & strict gate flag single-bone v49 but preserve multi-bone v49
+    const auditBefore = auditEmbeddedModelsIntegrity(tmp);
+    assert.equal(auditBefore.mdlV49List.length, 1);
+    assert.equal(auditBefore.mdlV49List[0].file, "models/scp/static_prop.mdl");
+    assert.equal(auditBefore.preservedMultiBoneV49List.length, 1);
+    assert.equal(auditBefore.preservedMultiBoneV49List[0].file, "models/scp/scp_096.mdl");
+    assert.equal(auditBefore.preservedMultiBoneV49List[0].numBones, 32);
+
+    // recoverAndPortCsgoModels downgrades only single-bone v49 -> v48 and leaves multi-bone v49 untouched
+    const portRes = recoverAndPortCsgoModels({
+      vmfText: vmf,
+      assetDir: tmp,
+      targetVpks: [],
+      sourceVpks: [],
+    });
+    assert.equal(portRes.downgradedExistingModels.length, 1);
+    assert.equal(portRes.downgradedExistingModels[0].path, "models/scp/static_prop.mdl");
+    assert.equal(portRes.preservedMultiBoneV49Models.length, 1);
+    assert.equal(portRes.preservedMultiBoneV49Models[0].path, "models/scp/scp_096.mdl");
+    assert.equal(portRes.preservedMultiBoneV49Models[0].numBones, 32);
+
+    assert.equal(fs.readFileSync(staticPath).readInt32LE(4), 48);
+    assert.equal(fs.readFileSync(animatedPath).readInt32LE(4), 49);
+
+    // After recoverAndPortCsgoModels: audit & strict gate pass with zero blockers
+    const auditAfter = auditEmbeddedModelsIntegrity(tmp);
+    assert.equal(auditAfter.mdlV49List.length, 0);
+    assert.equal(auditAfter.preservedMultiBoneV49List.length, 1);
+
+    const gateAfter = enforceStrictAssetGate({
+      vmfText: vmf,
+      resolveAsset: (rel) => {
+        const abs = path.join(tmp, rel);
+        return fs.existsSync(abs) ? { found: true, content: fs.readFileSync(abs) } : { found: false };
+      },
+    });
+    assert.equal(gateAfter.ok, true);
+    assert.equal(gateAfter.v49Models.length, 0);
+    assert.equal(gateAfter.preservedMultiBoneV49Models.length, 1);
+    assert.equal(gateAfter.preservedMultiBoneV49Models[0].path, "models/scp/scp_096.mdl");
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -26,6 +26,7 @@ export const CSGO_DEAD_PAK_EXTENSIONS = Object.freeze(new Set([
   ".lin",
   ".psd",
   ".tga",
+  ".vbsp",
 ]));
 
 export const CSGO_DEAD_PAK_PREFIXES = Object.freeze([

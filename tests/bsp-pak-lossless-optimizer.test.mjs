@@ -17,10 +17,15 @@ import {
   rebuildBspWithStoredPak,
   sha256Hex,
 } from "../src/porting/bsp-pak-lossless-optimizer.mjs";
-import {
-  findVisualSheets,
-  verifyFlowGate,
-} from "../../../Ported-Maps/verify-flow-gate.mjs";
+
+const FLOW_GATE_URL = new URL("../../../Ported-Maps/verify-flow-gate.mjs", import.meta.url);
+let findVisualSheets = null;
+let verifyFlowGate = null;
+if (fs.existsSync(FLOW_GATE_URL)) {
+  const mod = await import(FLOW_GATE_URL.href);
+  findVisualSheets = mod.findVisualSheets;
+  verifyFlowGate = mod.verifyFlowGate;
+}
 
 function makeMpegLayer3Frame({ verBits = 3, brIdx = 9, srBits = 0, padBit = 0, fill = 0x55 } = {}) {
   // verBits=3 (MPEG1), layerBits=1 (Layer III), no CRC (1) -> 0xFB
@@ -308,7 +313,11 @@ function buildMinimalValidBsp({ entityText = '{\n"classname" "worldspawn"\n}\n',
   return Buffer.concat([hdr, entBuf, entPad, glBuf, pakBuf]);
 }
 
-test("verify-flow-gate cryptographic pak-lossless-opt-receipt bridge passes on pure pak repack and FAILS CLOSED on 1-byte entity mutation + RS4 containment", () => {
+test("verify-flow-gate cryptographic pak-lossless-opt-receipt bridge passes on pure pak repack and FAILS CLOSED on 1-byte entity mutation + RS4 containment", (t) => {
+  if (!verifyFlowGate || !findVisualSheets) {
+    t.skip("external Ported-Maps/verify-flow-gate.mjs not present in standalone checkout");
+    return;
+  }
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ai-hammer-gate-pakopt-"));
   try {
     const mapName = "jb_test_pakopt";
