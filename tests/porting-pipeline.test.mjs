@@ -4,10 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  DEFAULT_COMPILER_CPU_CAP_RATIO,
+  appendCompilerThreadArgs,
   auditUncompressedBspLightingAndEntities,
   collectCleanPackEntries,
   isCsgoDeadPakAsset,
   prepareGmodCompileDir,
+  resolveCompilerThreadLimit,
 } from "../src/source-porting-pipeline.mjs";
 import {
   buildMapMechanismDossier,
@@ -45,6 +48,24 @@ test("P0: isCsgoDeadPakAsset and collectCleanPackEntries strip .vhv/.dds/.nut/.k
   }
 });
 
+test("P0: resolveCompilerThreadLimit enforces default 90% CPU cap and appendCompilerThreadArgs injects -threads and -low", () => {
+  assert.equal(DEFAULT_COMPILER_CPU_CAP_RATIO, 0.9);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16 }).threads, 14);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 12 }).threads, 10);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 8 }).threads, 7);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 4 }).threads, 3);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 1 }).threads, 1);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16, explicitThreads: 6 }).threads, 6);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16, explicitThreads: 99 }).threads, 16);
+
+  const injected = appendCompilerThreadArgs(["-both", "-game", "C:/gmod"], { threads: 14 });
+  assert.deepEqual(injected, ["-threads", "14", "-low", "-both", "-game", "C:/gmod"]);
+
+  // Respects caller-supplied -threads and -high without duplicating
+  const preserved = appendCompilerThreadArgs(["-threads", "2", "-high", "-game", "C:/gmod"], { threads: 14 });
+  assert.deepEqual(preserved, ["-threads", "2", "-high", "-game", "C:/gmod"]);
+});
+
 test("P0: prepareGmodCompileDir creates materials/models junctions, mount.cfg, and full gameinfo.txt", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ai-hammer-compdir-"));
   try {
@@ -65,6 +86,24 @@ test("P0: prepareGmodCompileDir creates materials/models junctions, mount.cfg, a
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("P0: resolveCompilerThreadLimit enforces default 90% CPU cap and appendCompilerThreadArgs injects -threads and -low", () => {
+  assert.equal(DEFAULT_COMPILER_CPU_CAP_RATIO, 0.9);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16 }).threads, 14);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 12 }).threads, 10);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 8 }).threads, 7);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 4 }).threads, 3);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 1 }).threads, 1);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16, explicitThreads: 6 }).threads, 6);
+  assert.equal(resolveCompilerThreadLimit({ logicalCpus: 16, explicitThreads: 99 }).threads, 16);
+
+  const injected = appendCompilerThreadArgs(["-both", "-game", "C:/gmod"], { threads: 14 });
+  assert.deepEqual(injected, ["-threads", "14", "-low", "-both", "-game", "C:/gmod"]);
+
+  // Respects caller-supplied -threads and -high without duplicating
+  const preserved = appendCompilerThreadArgs(["-threads", "2", "-high", "-game", "C:/gmod"], { threads: 14 });
+  assert.deepEqual(preserved, ["-threads", "2", "-high", "-game", "C:/gmod"]);
 });
 
 test("P0: auditUncompressedBspLightingAndEntities passes on optional local raw BSP and emits factual entity telemetry", () => {

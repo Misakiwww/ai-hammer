@@ -87,11 +87,14 @@ export {COMPILE_PRESETS} from "./core/compiler.mjs";
 export {
   CSGO_DEAD_PAK_EXTENSIONS,
   CSGO_DEAD_PAK_PREFIXES,
+  DEFAULT_COMPILER_CPU_CAP_RATIO,
+  appendCompilerThreadArgs,
   auditUncompressedBspLightingAndEntities,
   collectCleanPackEntries,
   isCsgoDeadPakAsset,
   packAndCompressBsp,
   prepareGmodCompileDir,
+  resolveCompilerThreadLimit,
   validateDemoteSidecarForVmf,
   writePackListFile,
 } from "./source-porting-pipeline.mjs";

@@ -4,6 +4,7 @@
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { packListIntoBsp } from "./core/compiler.mjs";
@@ -49,6 +50,62 @@ const NON_NETWORKED_ENTITY_PREFIXES = [
   "path_corner",
   "filter_",
 ];
+
+export const DEFAULT_COMPILER_CPU_CAP_RATIO = 0.9;
+
+/**
+ * Compute a safe worker thread limit for Source 1 compilers (`vvis.exe`, `vrad.exe`)
+ * so heavy compiles never saturate 100% of host CPU and freeze the desktop.
+ * Defaults to 90% of logical CPUs (and leaves at least 1 logical CPU free when >= 2 cores).
+ */
+export function resolveCompilerThreadLimit({
+  cpuCapRatio = DEFAULT_COMPILER_CPU_CAP_RATIO,
+  logicalCpus = Math.max(1, os.cpus()?.length || 1),
+  explicitThreads = null,
+} = {}) {
+  const cpus = Math.max(1, Math.floor(Number(logicalCpus) || 1));
+  if (explicitThreads !== null && explicitThreads !== undefined && explicitThreads !== "") {
+    const parsed = Math.floor(Number(explicitThreads));
+    if (Number.isFinite(parsed) && parsed >= 1) {
+      return {
+        threads: Math.min(cpus, parsed),
+        logicalCpus: cpus,
+        cpuCapRatio: null,
+        source: "explicit",
+      };
+    }
+  }
+  const rawRatio = Number(cpuCapRatio);
+  const ratio = Number.isFinite(rawRatio) ? Math.min(1, Math.max(0.1, rawRatio)) : DEFAULT_COMPILER_CPU_CAP_RATIO;
+  const threads = cpus <= 1
+    ? 1
+    : ratio >= 1
+      ? cpus
+      : Math.max(1, Math.min(cpus - 1, Math.floor(cpus * ratio)));
+  return {
+    threads,
+    logicalCpus: cpus,
+    cpuCapRatio: ratio,
+    source: "cpu_cap",
+  };
+}
+
+/**
+ * Inject `-threads <N>` (and optional `-low` priority) into Source compiler argv
+ * without overriding caller-supplied `-threads` or priority flags.
+ */
+export function appendCompilerThreadArgs(stageArgs, threadLimit, { lowPriority = true } = {}) {
+  const args = Array.isArray(stageArgs) ? [...stageArgs] : [];
+  const lower = new Set(args.map((a) => String(a).toLowerCase()));
+  const prefix = [];
+  if (threadLimit && Number.isInteger(threadLimit.threads) && threadLimit.threads >= 1 && !lower.has("-threads")) {
+    prefix.push("-threads", String(threadLimit.threads));
+  }
+  if (lowPriority && !lower.has("-low") && !lower.has("-high")) {
+    prefix.push("-low");
+  }
+  return [...prefix, ...args];
+}
 
 /**
  * Returns true if a relative asset path inside `assets/` is a CS:GO-only dead file

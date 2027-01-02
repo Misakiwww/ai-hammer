@@ -11,10 +11,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import {
+  DEFAULT_COMPILER_CPU_CAP_RATIO,
+  appendCompilerThreadArgs,
   auditUncompressedBspLightingAndEntities,
   collectCleanPackEntries,
   packAndCompressBsp,
   prepareGmodCompileDir,
+  resolveCompilerThreadLimit,
   validateDemoteSidecarForVmf,
   writePackListFile,
 } from "../src/source-porting-pipeline.mjs";
@@ -32,7 +35,14 @@ function sha256Text(text) {
 }
 
 function parseArgs(argv) {
-  const args = { onlyents: false, compress: true, syncGmod: false };
+  const args = {
+    onlyents: false,
+    compress: true,
+    syncGmod: false,
+    cpuCap: DEFAULT_COMPILER_CPU_CAP_RATIO,
+    threads: null,
+    lowPriority: true,
+  };
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--map-dir") args.mapDir = argv[++i];
@@ -40,6 +50,9 @@ function parseArgs(argv) {
     else if (a === "--compile-dir") args.compileDir = argv[++i];
     else if (a === "--gmod-root") args.gmodRoot = argv[++i];
     else if (a === "--css-root") args.cssRoot = argv[++i];
+    else if (a === "--threads") args.threads = Number(argv[++i]);
+    else if (a === "--cpu-cap") args.cpuCap = Number(argv[++i]);
+    else if (a === "--no-low-priority") args.lowPriority = false;
     else if (a === "--onlyents") args.onlyents = true;
     else if (a === "--no-compress") args.compress = false;
     else if (a === "--sync-gmod") args.syncGmod = true;
@@ -79,6 +92,12 @@ function main() {
 
   const prep = prepareGmodCompileDir({ compileDir, assetsDir, gmodRoot, cssRoot });
   fs.copyFileSync(srcVmf, workVmf);
+
+  const threadLimit = resolveCompilerThreadLimit({
+    cpuCapRatio: args.cpuCap,
+    explicitThreads: args.threads,
+  });
+  const compilerThreads = { ...threadLimit, lowPriority: args.lowPriority };
 
   const timings = {};
   const leakSelfHeal = {
@@ -187,9 +206,11 @@ function main() {
     if (!sealed) {
       throw new Error(`VBSP still leaked after ${MAX_LEAK_HEAL_ITERS} bounded self-heal iterations (steps=${JSON.stringify(leakSelfHeal.steps)}):\n${lastVbspStdout.slice(-1500)}`);
     }
-    const s2 = runStage(path.join(binDir, "vvis.exe"), ["-game", compileDir, rawBsp], "vvis");
+    const vvisArgs = appendCompilerThreadArgs(["-game", compileDir, rawBsp], threadLimit, { lowPriority: args.lowPriority });
+    const s2 = runStage(path.join(binDir, "vvis.exe"), vvisArgs, "vvis");
     timings.vvis = s2.sec;
-    const s3 = runStage(path.join(binDir, "vrad.exe"), ["-both", "-final", "-extrasky", "16", "-game", compileDir, rawBsp], "vrad");
+    const vradArgs = appendCompilerThreadArgs(["-both", "-final", "-extrasky", "16", "-game", compileDir, rawBsp], threadLimit, { lowPriority: args.lowPriority });
+    const s3 = runStage(path.join(binDir, "vrad.exe"), vradArgs, "vrad");
     timings.vrad = s3.sec;
   }
 
@@ -290,6 +311,7 @@ function main() {
     schema: "ai-hammer-gmod-compile-pack-v1",
     map: args.mapName,
     onlyents: args.onlyents,
+    compilerThreads,
     prepareActions: prep.actions,
     leakSelfHeal,
     timings: { ...timings, totalSec: Number(((Date.now() - tAll) / 1000).toFixed(1)) },
