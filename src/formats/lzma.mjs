@@ -40,7 +40,7 @@ function decodeStandaloneLzma(stdPayload, actualSize) {
   ].join("\n");
   let lastRes = null;
   const maxBuf = Math.max(actualSize + 1024, 32 * 1024 * 1024);
-  for (const [bin, prefix] of [["uv", ["run", "python", "-c", pyCode]], ["python", ["-c", pyCode]], ["python3", ["-c", pyCode]]]) {
+  for (const [bin, prefix] of [["uv", ["run", "python", "-c", pyCode]], ["python", ["-c", pyCode]], ["py", ["-3", "-c", pyCode]], ["python3", ["-c", pyCode]]]) {
     const res = spawnSync(bin, prefix, { input: tunedPayload, maxBuffer: maxBuf, windowsHide: true });
     if (!res.error) {
       lastRes = res;
@@ -126,7 +126,7 @@ export function decodePakZipAllEntriesInMemory(pakBuf) {
 
   const maxOut = Math.max(256 * 1024 * 1024, pakBuf.length * 8);
   let lastErr = "";
-  for (const [bin, args] of [["uv", ["run", "python", "-c", pyBatch]], ["python", ["-c", pyBatch]], ["python3", ["-c", pyBatch]]]) {
+  for (const [bin, args] of [["uv", ["run", "python", "-c", pyBatch]], ["python", ["-c", pyBatch]], ["py", ["-3", "-c", pyBatch]], ["python3", ["-c", pyBatch]]]) {
     const res = spawnSync(bin, args, { input: pakBuf, maxBuffer: maxOut, windowsHide: true });
     if (!res.error && res.status === 0 && Buffer.isBuffer(res.stdout) && res.stdout.length >= 4) {
       const buf = res.stdout;
@@ -231,8 +231,8 @@ export function extractLzmaZipArchiveToDir(zipBuffer, outDir) {
       extractedOk = true;
     } else {
       const pyScript = "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])";
-      for (const bin of ["python", "python3"]) {
-        const py = spawnSync(bin, ["-c", pyScript, zipPath, stageDir], { windowsHide: true });
+      for (const [bin, args] of [["python", ["-c", pyScript, zipPath, stageDir]], ["py", ["-3", "-c", pyScript, zipPath, stageDir]], ["python3", ["-c", pyScript, zipPath, stageDir]]]) {
+        const py = spawnSync(bin, args, { windowsHide: true });
         if (!py.error && py.status === 0) {
           extractedOk = true;
           break;
