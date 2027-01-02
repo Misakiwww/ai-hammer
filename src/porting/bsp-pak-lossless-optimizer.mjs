@@ -1424,7 +1424,7 @@ export function optimizeMapBspLossless({
     };
   }
 
-  // Enforce disk free space gate before writing to D:\ work slot or F:\ / E:\ (B8)
+  // Enforce disk free space gate before writing to work slot or target drives (B8)
   const libs = discoverSteamLibraries();
   checkDiskFreeSpaceGates({
     workDrivePath: workRoot,
@@ -1442,13 +1442,13 @@ export function optimizeMapBspLossless({
   // Compute pre-optimization 63-Lump cryptographic digest
   const preDigest = computeBspNonPak63DecodedDigest(origBspBuf);
 
-  // Preserve original BSP backup on D:\ (if not already backed up)
+  // Preserve original BSP backup in workRoot (if not already backed up)
   const backupBspPath = path.join(backupDir, `${mapName}.${preBspSha256.slice(0, 12)}.bsp`);
   if (!fs.existsSync(backupBspPath)) {
     fs.writeFileSync(backupBspPath, origBspBuf);
   }
 
-  // Build STORED BSP in single reusable D:\ work slot and run 64-bit bspzip -repack -compress
+  // Build STORED BSP in single reusable work slot and run 64-bit bspzip -repack -compress
   const storedBspBuf = rebuildBspWithStoredPak(origBspBuf, analysis.pakOff, analysis.keptEntries);
   fs.writeFileSync(workSlotBsp, storedBspBuf);
 
@@ -1531,7 +1531,7 @@ export function optimizeMapBspLossless({
         const dstAbs = path.join(assetsBackupRoot, rel);
         fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
         fs.copyFileSync(srcAbs, dstAbs);
-        // Move out of assets/ without rm by renaming if same drive, else unlink after verified D:\ backup?
+        // Move out of assets/ without rm by renaming if same drive, else unlink after verified backup
         // Wait: Rule #2 forbids rm/del/Remove-Item destructive deletes; move to mapDir top-level _pruned_assets_bak or Recycle Bin!
         const localStageBak = path.join(absMapDir, "_pruned_assets_bak", rel);
         fs.mkdirSync(path.dirname(localStageBak), { recursive: true });
