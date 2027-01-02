@@ -53,7 +53,7 @@ const PLANE_BYTES=20, NODE_BYTES=32, LEAF_BYTES=32, LEAF_BYTES_V19=56, MODEL_BYT
 const BRUSH_BYTES=12, BRUSHSIDE_BYTES=8, TEXINFO_BYTES=72, TEXDATA_BYTES=32;
 const MAX_BSP_BYTES=512*1024*1024;
 const MAX_VMF_OUTPUT_BYTES=128*1024*1024;
-const MAX_MODEL_DEPTH=256;
+const MAX_MODEL_DEPTH=4096;
 const MAX_BRUSHES=65536;
 const SPRP_ID=0x73707270;
 const E=0.0001;
@@ -849,7 +849,9 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
  const brushesOfModel=headnode=>{
   const found=new Set();
   const seenNodes=new Set();
-  const visit=(node,depth)=>{
+  const stack=[[headnode,0]];
+  while(stack.length>0){
+   const [node,depth]=stack.pop();
    if(depth>MAX_MODEL_DEPTH)throw new VmfError("BSP_DECOMPILE_TREE_DEPTH","BSP tree exceeds the depth budget");
    if(node<0){
     const leaf=leaves[-1-node];
@@ -859,16 +861,14 @@ export function decompileBspToVmf(bytes,{sourceName=null,includeStaticProps=true
      if(brushIndex===undefined)throw new VmfError("BSP_DECOMPILE_LEAF_BRUSH","Leaf brush index out of range");
      found.add(brushIndex);
     }
-    return;
+    continue;
    }
-   if(seenNodes.has(node))return;
+   if(seenNodes.has(node))continue;
    seenNodes.add(node);
    const entry=nodes[node];
    if(!entry)throw new VmfError("BSP_DECOMPILE_TREE_NODE","BSP tree points at a missing node");
-   visit(entry.children[0],depth+1);
-   visit(entry.children[1],depth+1);
-  };
-  visit(headnode,0);
+   stack.push([entry.children[1],depth+1],[entry.children[0],depth+1]);
+  }
   return [...found].sort((a,b)=>a-b);
  };
 
